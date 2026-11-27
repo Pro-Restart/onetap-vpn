@@ -4,61 +4,70 @@ import android.content.Context
 import android.util.Log
 import com.adguard.trusttunnel.AppNotifier
 import com.adguard.trusttunnel.DeepLink
-import com.adguard.trusttunnel.VpnPrepareActivity
 import com.adguard.trusttunnel.VpnService as TrustTunnelVpnService
 import com.adguard.trusttunnel.VpnState
-import com.onetapvpn.model.ServerProfile
 import java.io.File
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-class TrustTunnelEngine(private val context: Context) : VpnEngine, AppNotifier {
+internal class TrustTunnelEngine(context: Context) {
+    private val engine = TrustTunnelSessions(LegacySdk(context.applicationContext), Dispatchers.IO)
 
-    companion object {
-        private const val TAG = "TrustTunnelEngine"
-        private const val CONNECTION_TIMEOUT_MS = 30_000L
-    }
+    suspend fun prepare(rawLink: String): PreparedVpnSession = engine.prepare(rawLink)
 
-    private val connection = TrustTunnelConnection(CONNECTION_TIMEOUT_MS)
-    private var initialized = false
+    private class LegacySdk(private val context: Context) : TrustTunnelSdk {
+        private var initialized = false
+        override val usesLegacyEvents = true
 
-    override suspend fun connect(profile: ServerProfile) = withContext(Dispatchers.IO) {
-        if (!initialized) {
-            Log.d(TAG, "Initializing TrustTunnel SDK")
-            TrustTunnelVpnService.initialize(context)
-            val queryLogFile = File(context.filesDir, "trusttunnel_query_log.dat")
-            TrustTunnelVpnService.setAppNotifier(queryLogFile, this@TrustTunnelEngine)
-            initialized = true
+        override fun isPrepared(): Boolean = TrustTunnelVpnService.isPrepared(context)
+
+        override fun decode(rawLink: String): String = DeepLink.decode(rawLink)
+
+        override fun observe(id: Long, notify: (TrustTunnelEvent) -> Unit): AutoCloseable {
+            if (!initialized) {
+                TrustTunnelVpnService.initialize(context)
+                val logFile = File(context.filesDir, "trusttunnel_query_log.dat")
+                TrustTunnelVpnService.setAppNotifier(logFile, processNotifier)
+                initialized = true
+            }
+            return processNotifier.attach {
+                if (it == VpnState.CONNECTED.code) notify(TrustTunnelEvent.LegacyConnected)
+            }
         }
 
-        // The SDK's preparation activity waits for the Android VPN permission result.
-        if (!TrustTunnelVpnService.isPrepared(context)) {
-            Log.i(TAG, "Preparing VPN through TrustTunnel activity")
-            VpnPrepareActivity.start(context)
+        override fun start(id: Long, config: String) {
+            Log.d(TAG, "Starting TrustTunnel (prepared config length=${config.length})")
+            TrustTunnelVpnService.start(context, config, fallIntoRecovery = false)
         }
 
-        connection.connect(
-            rawLink = profile.rawLink,
-            decode = { DeepLink.decode(it) },
-            start = { config ->
-                Log.d(TAG, "Starting TrustTunnel (prepared config length=${config.length})")
-                TrustTunnelVpnService.start(context, config, fallIntoRecovery = false)
-            },
-            stop = { TrustTunnelVpnService.stop(context) }
-        )
+        override fun stop(id: Long): TrustTunnelStop {
+            TrustTunnelVpnService.stop(context)
+            return TrustTunnelStop.LEGACY_REQUESTED
+        }
     }
 
-    override suspend fun disconnect() = withContext(Dispatchers.IO) {
-        connection.cancelPending()
-        TrustTunnelVpnService.stop(context)
-        connection.onStateChanged(VpnState.DISCONNECTED.code)
+    private companion object {
+        const val TAG = "TrustTunnelEngine"
+        val processNotifier = LegacyTrustTunnelNotifier()
+    }
+}
+
+// SDK 1.3.0 retains this object for the process. Its delegate is scoped to one attempt.
+internal class LegacyTrustTunnelNotifier : AppNotifier {
+    private var listener: ((Int) -> Unit)? = null
+
+    @Synchronized
+    fun attach(deliver: (Int) -> Unit): AutoCloseable {
+        listener = deliver
+        return AutoCloseable {
+            synchronized(this) {
+                if (listener === deliver) listener = null
+            }
+        }
     }
 
-    override fun isConnected(): Boolean = connection.isConnected
-
+    @Synchronized
     override fun onStateChanged(state: Int) {
-        Log.d(TAG, "TrustTunnel state=$state")
-        connection.onStateChanged(state)
+        listener?.invoke(state)
     }
 
     override fun onConnectionInfo(info: String) = Unit

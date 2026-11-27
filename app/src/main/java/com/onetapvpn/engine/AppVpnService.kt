@@ -11,12 +11,12 @@ import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.onetapvpn.dispatcher.EngineDispatcher
-import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class AppVpnService : VpnService() {
@@ -24,12 +24,20 @@ class AppVpnService : VpnService() {
     companion object {
         private const val TAG = "AppVpnService"
         private const val CHANNEL_ID = "onetap_vpn"
-        private const val NOTIFICATION_ID = 1
+        private const val NOTIFICATION_ID = 2
 
         private const val EXTRA_ENGINE = "engine"
         private const val EXTRA_LINK = "raw_link"
         private const val EXTRA_LABEL = "label"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
+        private var processController: SessionController? = null
+
+        @Synchronized
+        private fun controller(context: Context): SessionController =
+            processController ?: SessionController(
+                CoroutineScope(SupervisorJob() + Dispatchers.Default),
+                EngineDispatcher(context.applicationContext)::prepare
+            ).also { processController = it }
 
         fun start(context: Context, profile: ServerProfile) {
             val intent = Intent(context, AppVpnService::class.java).apply {
@@ -48,82 +56,67 @@ class AppVpnService : VpnService() {
         }
     }
 
-    private val job = SupervisorJob()
-    private val scope = CoroutineScope(job)
-
-    private lateinit var dispatcher: EngineDispatcher
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var binding: VpnServiceBinding
 
     override fun onCreate() {
         super.onCreate()
-        dispatcher = EngineDispatcher(this)
         createNotificationChannel()
+        binding = VpnServiceBinding(controller(applicationContext), scope, object : VpnServiceBinding.Actions {
+            override fun startForeground() {
+                this@AppVpnService.startForeground(NOTIFICATION_ID, buildNotification("Подключение…"))
+            }
+
+            override fun showState(state: SessionState) {
+                val message = when (state.phase) {
+                    SessionPhase.IDLE -> "Отключено"
+                    SessionPhase.CONNECTING -> "Подключение…"
+                    SessionPhase.CONNECTED -> "Подключено: ${state.label}"
+                    SessionPhase.STOPPING -> "Остановка…"
+                    SessionPhase.ERROR -> "Ошибка подключения"
+                }
+                val error = state.error
+                if (error != null) Log.w(TAG, error)
+                updateNotification(if (error != null) "$message. $error" else message)
+            }
+
+            override fun reportFailure(message: String) {
+                Log.w(TAG, message)
+            }
+
+            override fun removeForeground() {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+
+            override fun stopService(startId: Int) {
+                if (startId == 0) stopSelf() else stopSelfResult(startId)
+            }
+        })
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
-            stopTunnel()
+            binding.stop(startId)
             return START_NOT_STICKY
         }
 
-        val engineName = intent?.getStringExtra(EXTRA_ENGINE)
-        val link = intent?.getStringExtra(EXTRA_LINK)
-        val label = intent?.getStringExtra(EXTRA_LABEL) ?: "OneTap VPN"
-
-        if (engineName == null || link == null) {
-            Log.w(TAG, "onStartCommand без профиля — останавливаемся")
-            stopSelf()
-            return START_NOT_STICKY
+        val accepted = binding.start(startId) {
+            vpnProfile(
+                intent?.getStringExtra(EXTRA_ENGINE),
+                intent?.getStringExtra(EXTRA_LINK),
+                intent?.getStringExtra(EXTRA_LABEL)
+            )
         }
-
-        val profile = ServerProfile(
-            engine = Engine.valueOf(engineName),
-            rawLink = link,
-            label = label
-        )
-
-        startForeground(NOTIFICATION_ID, buildNotification("Подключение…"))
-        startTunnel(profile)
-        return START_STICKY
-    }
-
-    private fun startTunnel(profile: ServerProfile) {
-        scope.launch {
-            try {
-                dispatcher.connect(profile)
-                updateNotification("Подключено: ${profile.label}")
-                Log.i(TAG, "Подключено через ${profile.engine}")
-            } catch (e: Exception) {
-                if (profile.engine == Engine.TRUSTTUNNEL) {
-                    val message = trustTunnelErrorMessage(e)
-                    Log.e(TAG, message)
-                    updateNotification("Ошибка: $message")
-                } else {
-                    Log.e(TAG, "Ошибка подключения", e)
-                    updateNotification("Ошибка: ${e.message}")
-                }
-                // Не убиваем сервис сразу, чтобы пользователь успел увидеть
-                // уведомление об ошибке в статусе foreground-сервиса.
-            }
-        }
-    }
-
-    private fun stopTunnel() {
-        scope.launch {
-            dispatcher.disconnect()
-            stopForeground(true)
-            stopSelf()
-        }
+        return if (accepted) START_STICKY else START_NOT_STICKY
     }
 
     override fun onRevoke() {
-        // Система/пользователь отозвали VPN-разрешение извне (например,
-        // включили другой VPN) — обязаны аккуратно закрыть свой туннель.
-        stopTunnel()
-        super.onRevoke()
+        scope.launch { binding.revoke() }
     }
 
     override fun onDestroy() {
-        job.cancel()
+        if (::binding.isInitialized) binding.destroy()
+        scope.cancel()
         super.onDestroy()
     }
 
