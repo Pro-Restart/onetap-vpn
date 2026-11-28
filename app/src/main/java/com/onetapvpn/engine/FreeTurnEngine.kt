@@ -1,6 +1,9 @@
 package com.onetapvpn.engine
 
 import com.onetapvpn.parser.FreeTurnMode
+import com.onetapvpn.parser.FreeTurnImport
+import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.FreeTurnProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
@@ -9,7 +12,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class FreeTurnError(message: String) {
     ABI("FreeTurn доступен только на ARM Android."),
-    RELAY_UNVERIFIED("Relay недоступен. Локальный канал капчи ядра требует проверки."),
     RELEASE_UNVERIFIED("FreeTurn пока доступен только в тестовой сборке."),
     PERMISSION("VPN-разрешение FreeTurn отсутствует или отозвано."),
     CONFIG("Ядро FreeTurn отклонило конфигурацию."),
@@ -27,9 +29,14 @@ internal enum class FreeTurnError(message: String) {
 
 internal class FreeTurnFailure(val code: FreeTurnError) : SessionFailure(code.userMessage)
 
-internal fun freeTurnUnavailable(mode: FreeTurnMode, abi: String?, debug: Boolean): FreeTurnError? = when {
+internal fun requireFreeTurnProfile(link: String): FreeTurnProfile = when (val result = FreeTurnLinkParser.parse(link)) {
+    is FreeTurnImport.Valid -> result.profile
+    is FreeTurnImport.RelayDraft -> throw SessionFailure("Заполните данные профиля FreeTurn Relay перед подключением.")
+    is FreeTurnImport.Invalid -> throw SessionFailure(result.error.message)
+}
+
+internal fun freeTurnUnavailable(abi: String?, debug: Boolean): FreeTurnError? = when {
     abi != "arm64-v8a" && abi != "armeabi-v7a" -> FreeTurnError.ABI
-    mode == FreeTurnMode.RELAY -> FreeTurnError.RELAY_UNVERIFIED
     !debug -> FreeTurnError.RELEASE_UNVERIFIED
     else -> null
 }

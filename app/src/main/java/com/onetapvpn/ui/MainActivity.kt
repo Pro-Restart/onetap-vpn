@@ -22,6 +22,8 @@ import com.onetapvpn.engine.AppVpnService
 import com.onetapvpn.engine.AndroidFreeTurn
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.parser.FreeTurnImport
+import com.onetapvpn.parser.FreeTurnLinkParser
 import com.onetapvpn.parser.LinkParser
 
 class MainActivity : ComponentActivity() {
@@ -33,6 +35,8 @@ class MainActivity : ComponentActivity() {
     private var pendingProfile: ServerProfile? = null
     private var resumed by mutableStateOf(false)
     private var blockedCaptcha by mutableStateOf<Long?>(null)
+    private class RelayDraftSelection(val profile: ServerProfile, val draft: FreeTurnImport.RelayDraft)
+    private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -77,6 +81,17 @@ class MainActivity : ComponentActivity() {
                     )
                     captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
                         FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
+                    }
+                    relayDraft?.takeIf { captcha == null }?.let { edit ->
+                        FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
+                            relayDraft = null
+                            val previous = edit.profile
+                            if (selectedProfileState.value !== previous) return@FreeTurnRelayDialog
+                            val completed = previous.copy(rawLink = ready.link, label = ready.profile.mode.label)
+                            profilesState.value = profilesState.value.map { if (it === previous) completed else it }
+                            selectedProfileState.value = completed
+                            prepareVpn(completed)
+                        }
                     }
                 }
             }
@@ -132,6 +147,24 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (profile.engine == Engine.FREETURN) {
+            AndroidFreeTurn.userError.value = null
+            when (val imported = FreeTurnLinkParser.parse(profile.rawLink)) {
+                is FreeTurnImport.RelayDraft -> {
+                    relayDraft = RelayDraftSelection(profile, imported)
+                    return
+                }
+                is FreeTurnImport.Invalid -> {
+                    statusMessageState.value = imported.error.message
+                    return
+                }
+                is FreeTurnImport.Valid -> Unit
+            }
+        }
+        prepareVpn(profile)
+    }
+
+    private fun prepareVpn(profile: ServerProfile) {
         // Обязательный системный шаг: VpnService.prepare() возвращает Intent,
         // только если разрешение ещё не выдано этому приложению — если null,
         // можно стартовать сразу.

@@ -28,7 +28,12 @@ internal enum class FreeTurnImportError(val message: String) {
 }
 
 internal sealed interface FreeTurnImport {
-    class Valid(val profile: FreeTurnProfile) : FreeTurnImport
+    class Valid(val profile: FreeTurnProfile, val link: String) : FreeTurnImport
+    class RelayDraft(
+        internal val fields: JsonObject,
+        val needsCall: Boolean,
+        val needsTunnel: Boolean
+    ) : FreeTurnImport
     data class Invalid(val error: FreeTurnImportError) : FreeTurnImport
 }
 
@@ -48,7 +53,8 @@ internal object FreeTurnLinkParser {
         "n", "spc", "cid", "dns", "dnss", "mcap", "name"
     )
     private val encodedPattern = Regex("[A-Za-z0-9_-]+")
-    private val callPath = Regex("/call/join/([A-Za-z0-9_-]{1,512})/?")
+    private val joinCode = Regex("[A-Za-z0-9_-]{1,512}")
+    private val callPath = Regex("/call/join/(${joinCode.pattern})/?")
     private val hostLabel = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
     private val ipv6Literal = Regex("[0-9A-Fa-f:.]+")
     private val hexKey = Regex("[0-9A-Fa-f]{64}")
@@ -74,7 +80,7 @@ internal object FreeTurnLinkParser {
         }
 
         return try {
-            FreeTurnImport.Valid(profile(json))
+            profile(json, link)
         } catch (e: InvalidOption) {
             FreeTurnImport.Invalid(e.error)
         }
@@ -82,7 +88,21 @@ internal object FreeTurnLinkParser {
 
     fun isBareCall(link: String): Boolean = link.startsWith("https://") && callCode(link) != null
 
-    private fun profile(json: JsonObject): FreeTurnProfile {
+    fun complete(draft: FreeTurnImport.RelayDraft, call: String, wireGuard: String): FreeTurnImport {
+        if ((draft.needsCall && call.length > MAX_ENCODED) ||
+            (draft.needsTunnel && wireGuard.length > MAX_DECODED)
+        ) return FreeTurnImport.Invalid(FreeTurnImportError.FORMAT)
+        val fields = buildJsonObject {
+            draft.fields.forEach { (name, value) -> put(name, value) }
+            if (draft.needsCall) put("vk", call.trim())
+            if (draft.needsTunnel) put("wg", wireGuard.trim().removePrefix("\uFEFF"))
+        }
+        val bytes = fields.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_DECODED) return FreeTurnImport.Invalid(FreeTurnImportError.FORMAT)
+        return parse(SCHEME + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes))
+    }
+
+    private fun profile(json: JsonObject, link: String): FreeTurnImport {
         val version = json.number("v", 0..Int.MAX_VALUE) ?: invalid(FreeTurnImportError.MISSING)
         if (version != 1) invalid(FreeTurnImportError.VERSION)
         if (!supportedFields.containsAll(json.keys)) invalid(FreeTurnImportError.OPTION)
@@ -95,12 +115,14 @@ internal object FreeTurnLinkParser {
             invalid(FreeTurnImportError.OPTION)
         }
 
-        val wireGuard = json.requiredText("wg")
-        val tunnel = parseWireGuard(wireGuard) ?: invalid(FreeTurnImportError.TUNNEL)
+        val wireGuard = json.text("wg")?.takeIf { it.isNotBlank() }
+        if (wireGuard == null && mode == FreeTurnMode.DIRECT) invalid(FreeTurnImportError.MISSING)
+        val tunnel = wireGuard?.let { parseWireGuard(it) ?: invalid(FreeTurnImportError.TUNNEL) }
         val rawCall = json.text("vk")
         val call = if (mode == FreeTurnMode.RELAY) {
-            if (rawCall.isNullOrBlank()) invalid(FreeTurnImportError.MISSING)
-            callCode(rawCall) ?: invalid(FreeTurnImportError.VALUE)
+            rawCall?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                it.takeIf(joinCode::matches) ?: callCode(it) ?: invalid(FreeTurnImportError.VALUE)
+            }
         } else {
             if (!rawCall.isNullOrEmpty()) invalid(FreeTurnImportError.OPTION)
             null
@@ -123,6 +145,10 @@ internal object FreeTurnLinkParser {
         }
         json.flag("mcap")
         json.text("name")
+        if (mode == FreeTurnMode.RELAY && (call == null || tunnel == null)) {
+            return FreeTurnImport.RelayDraft(json, needsCall = call == null, needsTunnel = tunnel == null)
+        }
+        checkNotNull(tunnel)
 
         val config = buildJsonObject {
             put("provider", mode.provider)
@@ -155,7 +181,7 @@ internal object FreeTurnLinkParser {
                 put("mtu", tunnel.mtu)
             }
         }
-        return FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString())
+        return FreeTurnImport.Valid(FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString()), link)
     }
 
     private fun callCode(url: String): String? {

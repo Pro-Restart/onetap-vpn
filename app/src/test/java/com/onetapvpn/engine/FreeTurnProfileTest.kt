@@ -14,9 +14,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -61,11 +65,14 @@ class FreeTurnProfileTest {
     }
 
     @Test fun `mixed import keeps order and reports unsupported FreeTurn inputs`() {
-        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()}\nhttps://example.com/call/join/test_code\nvless://synthetic"
+        val relay = link("provider" to "vk")
+        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()},$relay\nhttps://example.com/call/join/test_code\nvless://synthetic"
         val report = LinkParser.parseWithReport(content)
-        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.XRAY_SINGBOX), report.profiles.map { it.engine })
+        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.XRAY_SINGBOX), report.profiles.map { it.engine })
         assertEquals(listOf(FreeTurnImportError.FORMAT, FreeTurnImportError.MISSING), report.freeTurnErrors)
         assertEquals("FreeTurn Direct", report.profiles[1].label)
+        assertEquals("FreeTurn Relay · требуется настройка", report.profiles[2].label)
+        assertNotNull(LinkParser.detect(relay))
     }
 
     @Test fun `damaged profiles give typed reasons without retaining the source`() {
@@ -74,9 +81,10 @@ class FreeTurnProfileTest {
         assertError(FreeTurnImportError.FORMAT, encoded("{broken".toByteArray()))
         assertError(FreeTurnImportError.VERSION, link("v" to 2))
         assertError(FreeTurnImportError.MISSING, link("peer" to ""))
-        assertError(FreeTurnImportError.MISSING, link("provider" to "vk"))
         assertError(FreeTurnImportError.TUNNEL, link("wg" to "[Interface]"))
         assertError(FreeTurnImportError.OPTION, link("mode" to "tcp"))
+        assertError(FreeTurnImportError.OPTION, link("listen" to "example.com:65535"))
+        assertError(FreeTurnImportError.OPTION, link("provider" to "vk", "wg" to null, "mode" to "tcp"))
         assertError(FreeTurnImportError.OPTION, link("subUrl" to "https://example.com/sub"))
         assertError(FreeTurnImportError.VALUE, link("provider" to "vk", "vk" to "https://example.com/not-a-call"))
         assertError(FreeTurnImportError.VALUE, link("n" to "1"))
@@ -99,12 +107,33 @@ class FreeTurnProfileTest {
         assertEquals(disabled, parse(link("wg" to disabled)).wireGuard)
     }
 
-    @Test fun `only Direct on ARM starts in debug with this archive`() {
-        assertNull(freeTurnUnavailable(FreeTurnMode.DIRECT, "arm64-v8a", debug = true))
-        assertNull(freeTurnUnavailable(FreeTurnMode.DIRECT, "armeabi-v7a", debug = true))
-        assertEquals(FreeTurnError.ABI, freeTurnUnavailable(FreeTurnMode.DIRECT, "x86_64", debug = true))
-        assertEquals(FreeTurnError.RELAY_UNVERIFIED, freeTurnUnavailable(FreeTurnMode.RELAY, "arm64-v8a", debug = true))
-        assertEquals(FreeTurnError.RELEASE_UNVERIFIED, freeTurnUnavailable(FreeTurnMode.DIRECT, "arm64-v8a", debug = false))
+    @Test fun `both modes use the ARM debug availability policy`() {
+        assertNull(freeTurnUnavailable("arm64-v8a", debug = true))
+        assertNull(freeTurnUnavailable("armeabi-v7a", debug = true))
+        assertEquals(FreeTurnError.ABI, freeTurnUnavailable("x86_64", debug = true))
+        assertEquals(FreeTurnError.RELEASE_UNVERIFIED, freeTurnUnavailable("arm64-v8a", debug = false))
+    }
+
+    @Test fun `relay drafts only request missing fields and completion is revalidated`() {
+        val missingCall = FreeTurnLinkParser.parse(link("provider" to "vk")) as FreeTurnImport.RelayDraft
+        assertTrue(missingCall.needsCall)
+        assertFalse(missingCall.needsTunnel)
+        val missingTunnel = FreeTurnLinkParser.parse(link("provider" to "vk", "vk" to "test_code", "wg" to null))
+            as FreeTurnImport.RelayDraft
+        assertFalse(missingTunnel.needsCall)
+        assertTrue(missingTunnel.needsTunnel)
+        val missingBoth = FreeTurnLinkParser.parse(link("provider" to "vk", "wg" to null)) as FreeTurnImport.RelayDraft
+        assertTrue(missingBoth.needsCall)
+        assertTrue(missingBoth.needsTunnel)
+        assertEquals(FreeTurnImport.Invalid(FreeTurnImportError.TUNNEL), FreeTurnLinkParser.complete(missingBoth, "test_code", "[Interface]"))
+        assertEquals(FreeTurnImport.Invalid(FreeTurnImportError.VALUE), FreeTurnLinkParser.complete(missingCall, "http://example.com/call/join/test_code", ""))
+        val filled = FreeTurnLinkParser.complete(missingBoth, "test_code", tunnel) as FreeTurnImport.Valid
+        assertEquals(filled.profile.coreConfig, parse(filled.link).coreConfig)
+        assertEquals(filled.profile.coreConfig, parse(link("provider" to "vk", "vk" to "test_code")).coreConfig)
+        assertEquals(filled.profile.coreConfig, (FreeTurnLinkParser.complete(missingTunnel, "ignored", tunnel) as FreeTurnImport.Valid).profile.coreConfig)
+        assertEquals(filled.profile.coreConfig, (FreeTurnLinkParser.complete(missingCall, "test_code", "ignored") as FreeTurnImport.Valid).profile.coreConfig)
+        assertError(FreeTurnImportError.MISSING, link("wg" to null))
+        assertError(FreeTurnImportError.MISSING, link("provider" to "vk", "peer" to null))
     }
 
     @Test fun `service ticket is single use expiring and never carries the profile label`() {
@@ -123,17 +152,41 @@ class FreeTurnProfileTest {
         assertNull(tickets.take(discarded))
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `an incomplete Relay ticket cannot stop the active tunnel`() = runTest {
+        var stops = 0
+        val active = object : PreparedVpnSession {
+            override suspend fun connect(id: Long, onEvent: (Long, EngineEvent) -> Unit) = Unit
+            override suspend fun disconnect(id: Long): StopResult {
+                stops++
+                return StopResult.RELEASED
+            }
+        }
+        val controller = SessionController(backgroundScope, { candidate ->
+            if (candidate.engine == Engine.FREETURN) requireFreeTurnProfile(candidate.rawLink)
+            active
+        })
+        val owner = controller.attach()
+        controller.connect(owner, ServerProfile(Engine.AMNEZIA_WG, "synthetic", "Active"))
+        runCurrent()
+        controller.connect(owner, ServerProfile(Engine.FREETURN, link("provider" to "vk", "wg" to null), "Relay"))
+        runCurrent()
+        assertEquals(0, stops)
+        assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
+        assertNotNull(owner.state.value.error)
+    }
+
     private fun assertError(error: FreeTurnImportError, input: String) {
         assertEquals(FreeTurnImport.Invalid(error), FreeTurnLinkParser.parse(input))
     }
 
     private fun parse(input: String) = (FreeTurnLinkParser.parse(input) as FreeTurnImport.Valid).profile
 
-    private fun link(vararg fields: Pair<String, Any>): String {
+    private fun link(vararg fields: Pair<String, Any?>): String {
         val values = fields.toMap()
         val json = buildJsonObject {
             for ((key, value) in mapOf("v" to 1, "peer" to "192.0.2.10:51820", "provider" to "direct", "wg" to tunnel) + values) {
-                if (value is Int) put(key, value) else put(key, value.toString())
+                if (value is Int) put(key, value) else if (value != null) put(key, value.toString())
             }
         }
         return encoded(json.toString().toByteArray())

@@ -12,8 +12,6 @@ import android.os.Process
 import android.os.SystemClock
 import com.onetapvpn.BuildConfig
 import com.freeturn.core.mobile.Mobile
-import com.onetapvpn.parser.FreeTurnImport
-import com.onetapvpn.parser.FreeTurnLinkParser
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,12 +32,9 @@ internal object AndroidFreeTurn {
     }
 
     fun prepare(context: Context, link: String): PreparedVpnSession {
-        val parsed = when (val result = FreeTurnLinkParser.parse(link)) {
-            is FreeTurnImport.Valid -> result.profile
-            is FreeTurnImport.Invalid -> throw SessionFailure(result.error.message)
-        }
+        val parsed = requireFreeTurnProfile(link)
         val abis = if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
-        freeTurnUnavailable(parsed.mode, abis.firstOrNull(), BuildConfig.DEBUG)?.let(::fail)
+        freeTurnUnavailable(abis.firstOrNull(), BuildConfig.DEBUG)?.let(::fail)
         val host = currentHost?.takeIf { it.get() != null } ?: fail(FreeTurnError.TUN)
         if (VpnService.prepare(context) != null) fail(FreeTurnError.PERMISSION)
 

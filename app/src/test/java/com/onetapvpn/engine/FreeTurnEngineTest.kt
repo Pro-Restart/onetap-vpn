@@ -202,7 +202,8 @@ class FreeTurnEngineTest {
 
     @Test fun `switch waits for worker death and ignores events from FreeTurn afterwards`() = runTest {
         val runner = FakeRunner()
-        val engine = engine(runner)
+        val captcha = FreeTurnCaptcha()
+        val engine = engine(runner, captcha)
         val controller = SessionController(backgroundScope, { profile ->
             if (profile.engine == Engine.FREETURN) engine
             else if (profile.rawLink == "invalid") throw SessionFailure("Invalid test profile.")
@@ -221,16 +222,22 @@ class FreeTurnEngineTest {
         runCurrent()
         assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
         assertEquals(0, runner.stops)
+        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
+        runCurrent()
+        assertTrue(captcha.state.value != null)
         controller.connect(owner, ServerProfile(Engine.AMNEZIA_WG, "valid", "Fallback test"))
         runCurrent()
         assertEquals(SessionPhase.STOPPING, owner.state.value.phase)
+        assertNull(captcha.state.value)
         runner.released.complete(true)
         runCurrent()
         assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
         val current = owner.state.value
         runner.signal(FreeTurnSignal.Status(false, false))
+        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/late", true))
         runCurrent()
         assertEquals(current, owner.state.value)
+        assertNull(captcha.state.value)
     }
 
     @Test fun `revoke clears manual verification and waits for native shutdown`() = runTest {

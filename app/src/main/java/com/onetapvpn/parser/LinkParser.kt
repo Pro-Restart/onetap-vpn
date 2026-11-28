@@ -30,8 +30,8 @@ object LinkParser {
             val link = fragment.trim().removePrefix("\uFEFF")
             if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
                 when (val result = FreeTurnLinkParser.parse(link)) {
-                    is FreeTurnImport.Valid -> profiles.add(ServerProfile(Engine.FREETURN, link, result.profile.mode.label))
                     is FreeTurnImport.Invalid -> errors.add(result.error)
+                    else -> freeTurnProfile(link, result)?.let(profiles::add)
                 }
             } else if (FreeTurnLinkParser.isBareCall(link)) {
                 errors.add(FreeTurnImportError.MISSING)
@@ -44,8 +44,7 @@ object LinkParser {
 
     fun detect(link: String): ServerProfile? {
         if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
-            val parsed = FreeTurnLinkParser.parse(link) as? FreeTurnImport.Valid ?: return null
-            return ServerProfile(Engine.FREETURN, link, parsed.profile.mode.label)
+            return freeTurnProfile(link, FreeTurnLinkParser.parse(link))
         }
         val lower = link.lowercase()
 
@@ -77,6 +76,12 @@ object LinkParser {
             rawLink = link,
             label = extractLabel(link, engine)
         )
+    }
+
+    private fun freeTurnProfile(link: String, result: FreeTurnImport): ServerProfile? = when (result) {
+        is FreeTurnImport.Valid -> ServerProfile(Engine.FREETURN, link, result.profile.mode.label)
+        is FreeTurnImport.RelayDraft -> ServerProfile(Engine.FREETURN, link, "FreeTurn Relay · требуется настройка")
+        is FreeTurnImport.Invalid -> null
     }
 
     private fun looksLikeWireguardConfig(link: String): Boolean {
