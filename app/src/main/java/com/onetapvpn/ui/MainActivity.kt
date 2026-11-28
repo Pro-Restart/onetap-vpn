@@ -1,6 +1,9 @@
 package com.onetapvpn.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.VpnService
 import android.net.Uri
 import android.os.Bundle
@@ -8,6 +11,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -20,19 +26,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
 import com.onetapvpn.engine.AndroidFreeTurn
+import com.onetapvpn.engine.displayText
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnLinkParser
-import com.onetapvpn.parser.LinkParser
 
 class MainActivity : ComponentActivity() {
 
-    private var profilesState = mutableStateOf<List<ServerProfile>>(emptyList())
-    private var selectedProfileState = mutableStateOf<ServerProfile?>(null)
-    private var statusMessageState = mutableStateOf("Загрузите файл со ссылками")
+    private val screen by lazy { ViewModelProvider(this)[ConnectionViewModel::class.java].screen }
+    private val session by lazy { AppVpnService.states(applicationContext) }
 
-    private var pendingProfile: ServerProfile? = null
     private var resumed by mutableStateOf(false)
     private var blockedCaptcha by mutableStateOf<Long?>(null)
     private class RelayDraftSelection(val profile: ServerProfile, val draft: FreeTurnImport.RelayDraft)
@@ -42,21 +46,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.GetContent()
     ) { uri: Uri? -> uri?.let { loadProfilesFrom(it) } }
 
-    // Системный запрос разрешения на создание VPN-интерфейса.
-    // БЕЗ этого шага VpnService.Builder().establish() всегда будет падать —
-    // именно это было незаметно пропущено раньше (permission на СЕРВИС и
-    // permission на VPN-туннель — разные вещи: BIND_VPN_SERVICE защищает
-    // сервис, а VpnService.prepare()/этот launcher — это согласие пользователя
-    // на сам перехват трафика).
+    private val notificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        screen.consumePermission()?.let(::prepareVpn)
+    }
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK) {
-            pendingProfile?.let { startVpn(it) }
-        } else {
-            statusMessageState.value = "Разрешение на VPN не получено"
-        }
-        pendingProfile = null
+        val profile = screen.consumePermission() ?: return@registerForActivityResult
+        if (result.resultCode == RESULT_OK) startVpn(profile)
+        else screen.message = "Разрешение на VPN не получено"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,16 +65,23 @@ class MainActivity : ComponentActivity() {
         readCaptchaAction(intent)
         setContent {
             val captcha by AndroidFreeTurn.captcha.state.collectAsState()
-            val freeTurnError by AndroidFreeTurn.userError.collectAsState()
+            val current by produceState(session.value, session) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    session.collect { value = it }
+                }
+            }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MainScreen(
-                        profiles = profilesState.value,
-                        selectedProfile = selectedProfileState.value,
-                        statusMessage = freeTurnError?.takeIf { selectedProfileState.value?.engine == Engine.FREETURN }
-                            ?: statusMessageState.value,
+                        profiles = screen.profiles,
+                        selectedProfile = screen.selected,
+                        statusMessage = screen.message,
+                        vpnStatus = current.displayText(),
+                        onDisconnect = current.attemptId?.takeIf { current.canDisconnect }?.let { id ->
+                            { AppVpnService.stop(this, id) }
+                        },
                         onPickFile = { filePicker.launch("text/plain") },
-                        onSelectProfile = { selectedProfileState.value = it },
+                        onSelectProfile = { screen.selected = it },
                         onConnectClick = { requestConnect() },
                         onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
                             { blockedCaptcha = null }
@@ -86,11 +94,8 @@ class MainActivity : ComponentActivity() {
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null
                             val previous = edit.profile
-                            if (selectedProfileState.value !== previous) return@FreeTurnRelayDialog
                             val completed = previous.copy(rawLink = ready.link, label = ready.profile.mode.label)
-                            profilesState.value = profilesState.value.map { if (it === previous) completed else it }
-                            selectedProfileState.value = completed
-                            prepareVpn(completed)
+                            if (screen.replaceSelected(previous, completed)) requestNotifications(completed)
                         }
                     }
                 }
@@ -123,45 +128,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadProfilesFrom(uri: Uri) {
-        AndroidFreeTurn.userError.value = null
-        try {
-            val content = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                ?: run { statusMessageState.value = "Не удалось прочитать файл"; return }
-
-            val report = LinkParser.parseWithReport(content)
-            val parsed = report.profiles
-            profilesState.value = parsed
-            selectedProfileState.value = parsed.firstOrNull()
-            val count = if (parsed.isEmpty()) "Ни одна ссылка не распознана" else "Распознано профилей: ${parsed.size}"
-            val errors = report.freeTurnErrors.groupingBy { it }.eachCount()
-                .entries.joinToString("\n") { "${it.key.message} (${it.value})" }
-            statusMessageState.value = listOf(count, errors).filter { it.isNotEmpty() }.joinToString("\n")
-        } catch (_: Exception) {
-            statusMessageState.value = "Не удалось прочитать файл"
-        }
+        val resolver = applicationContext.contentResolver
+        screen.import { resolver.openInputStream(uri) }
     }
 
     private fun requestConnect() {
-        val profile = selectedProfileState.value ?: run {
+        if (screen.awaitingPermission) return
+        val profile = screen.selected ?: run {
             Toast.makeText(this, "Выберите профиль", Toast.LENGTH_SHORT).show()
             return
         }
 
         if (profile.engine == Engine.FREETURN) {
-            AndroidFreeTurn.userError.value = null
             when (val imported = FreeTurnLinkParser.parse(profile.rawLink)) {
                 is FreeTurnImport.RelayDraft -> {
                     relayDraft = RelayDraftSelection(profile, imported)
                     return
                 }
                 is FreeTurnImport.Invalid -> {
-                    statusMessageState.value = imported.error.message
+                    screen.message = imported.error.message
                     return
                 }
                 is FreeTurnImport.Valid -> Unit
             }
         }
-        prepareVpn(profile)
+        requestNotifications(profile)
+    }
+
+    private fun requestNotifications(profile: ServerProfile) {
+        val granted = Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (shouldRequestNotificationPermission(Build.VERSION.SDK_INT, granted)) {
+            if (screen.beginPermission(profile)) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            prepareVpn(profile)
+        }
     }
 
     private fun prepareVpn(profile: ServerProfile) {
@@ -170,8 +171,7 @@ class MainActivity : ComponentActivity() {
         // можно стартовать сразу.
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
-            pendingProfile = profile
-            vpnPermissionLauncher.launch(prepareIntent)
+            if (screen.beginPermission(profile)) vpnPermissionLauncher.launch(prepareIntent)
         } else {
             startVpn(profile)
         }
@@ -179,12 +179,9 @@ class MainActivity : ComponentActivity() {
 
     private fun startVpn(profile: ServerProfile) {
         try {
-            AndroidFreeTurn.userError.value = null
             AppVpnService.start(this, profile)
-            statusMessageState.value = "Запуск подключения через ${profile.engine}…"
-        } catch (e: Exception) {
-            if (profile.engine != Engine.FREETURN) throw e
-            statusMessageState.value = "Не удалось запустить подключение FreeTurn."
+        } catch (_: Exception) {
+            screen.message = "Не удалось запустить подключение VPN."
         }
     }
 }
@@ -197,7 +194,9 @@ fun MainScreen(
     onPickFile: () -> Unit,
     onSelectProfile: (ServerProfile) -> Unit,
     onConnectClick: () -> Unit,
-    onOpenCaptcha: (() -> Unit)? = null
+    onOpenCaptcha: (() -> Unit)? = null,
+    vpnStatus: String? = null,
+    onDisconnect: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -228,7 +227,10 @@ fun MainScreen(
             Spacer(modifier = Modifier.weight(1f))
         }
 
+        vpnStatus?.let { Text(it) }
         Text(statusMessage, modifier = Modifier.padding(vertical = 12.dp))
+
+        if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
 
         if (onOpenCaptcha != null) TextButton(onClick = onOpenCaptcha) { Text("Открыть ручную проверку") }
 

@@ -6,6 +6,10 @@ import com.onetapvpn.parser.FreeTurnLinkParser
 import com.onetapvpn.parser.FreeTurnProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -20,6 +24,7 @@ internal enum class FreeTurnError(message: String) {
     START("Не удалось запустить ядро FreeTurn."),
     TIMEOUT("FreeTurn не подтвердил подключение в срок."),
     NETWORK("Соединение FreeTurn потеряно."),
+    RECOVERY_TIMEOUT("FreeTurn не восстановил соединение в срок."),
     CAPTCHA("Получен недопустимый запрос ручной проверки FreeTurn."),
     CAPTCHA_TIMEOUT("Время ручной проверки FreeTurn истекло."),
     CAPTCHA_CANCELLED("Ручная проверка FreeTurn отменена.");
@@ -27,7 +32,14 @@ internal enum class FreeTurnError(message: String) {
     val userMessage = message
 }
 
-internal class FreeTurnFailure(val code: FreeTurnError) : SessionFailure(code.userMessage)
+internal class FreeTurnFailure(val code: FreeTurnError) : SessionFailure(code.userMessage, when (code) {
+    FreeTurnError.PERMISSION -> SessionError.PERMISSION
+    FreeTurnError.NETWORK -> SessionError.NETWORK
+    FreeTurnError.RECOVERY_TIMEOUT -> SessionError.RECOVERY_TIMEOUT
+    FreeTurnError.CONFIG -> SessionError.INVALID_PROFILE
+    FreeTurnError.START, FreeTurnError.TIMEOUT -> SessionError.START
+    else -> SessionError.ENGINE
+})
 
 internal fun requireFreeTurnProfile(link: String): FreeTurnProfile = when (val result = FreeTurnLinkParser.parse(link)) {
     is FreeTurnImport.Valid -> result.profile
@@ -42,7 +54,14 @@ internal fun freeTurnUnavailable(abi: String?, debug: Boolean): FreeTurnError? =
 }
 
 internal sealed interface FreeTurnSignal {
-    data class Status(val transportReady: Boolean, val handshake: Boolean) : FreeTurnSignal
+    data class Status(
+        val transportReady: Boolean,
+        val handshake: Boolean,
+        val phase: String = if (transportReady) "connected" else "connecting",
+        val handshakeAgeSec: Long = -1,
+        val observedAtMillis: Long = 0
+    ) : FreeTurnSignal
+    data class Network(val route: Any?) : FreeTurnSignal
     data class Failed(val code: FreeTurnError) : FreeTurnSignal
     class Captcha(val url: String, val manual: Boolean) : FreeTurnSignal
 }
@@ -65,8 +84,11 @@ internal class FreeTurnEngine(
     private val clockMillis: () -> Long,
     private val connectTimeoutMillis: Long = 30_000,
     private val captchaTimeoutMillis: Long = 180_000,
-    private val releaseTimeoutMillis: Long = 10_000
+    private val releaseTimeoutMillis: Long = 10_000,
+    private val networkAvailable: Flow<Any?> = flowOf(Unit),
+    private val recoveryTimeoutMillis: Long = 120_000
 ) : PreparedVpnSession {
+    override val reportsConnectionState = true
     private val lock = Mutex()
     private val signals = Channel<FreeTurnSignal>(Channel.UNLIMITED)
     private var run: FreeTurnRun? = null
@@ -82,44 +104,103 @@ internal class FreeTurnEngine(
             val startAt = clockMillis()
             withTimeoutOrNull(connectTimeoutMillis) { active.start() }
                 ?: throw FreeTurnFailure(FreeTurnError.TIMEOUT)
-            awaitConnection(id, startAt, onEvent)
+            coroutineScope {
+                val networkObserver = launch {
+                    networkAvailable.collect { signals.trySend(FreeTurnSignal.Network(it)) }
+                }
+                try {
+                    awaitConnection(id, startAt, onEvent)
+                } finally {
+                    networkObserver.cancel()
+                }
+            }
         } finally {
             captcha.close(id)
         }
     }
 
     private suspend fun awaitConnection(id: Long, startAt: Long, onEvent: (Long, EngineEvent) -> Unit) {
-        var remainingStart = connectTimeoutMillis - (clockMillis() - startAt)
-        var deadline = clockMillis() + remainingStart
+        var phase = EngineEvent.CONNECTING
+        var network: Any? = Unit
+        var networkKnown = false
+        var everConnected = false
+        var recoveryStarted: Long? = null
+        var handshakeAfter: Long? = null
+        var previousHandshakeUpperBound: Long? = null
+        var remainingStart = (connectTimeoutMillis - (clockMillis() - startAt)).coerceAtLeast(0)
+        var startDeadline = startAt + connectTimeoutMillis
         var captchaDeadline: Long? = null
         var waitingCaptcha = false
-        var connected = false
+
+        fun show(next: EngineEvent) {
+            if (next == phase) return
+            phase = next
+            onEvent(id, next)
+        }
+
+        fun waitForRecovery(now: Long) {
+            if (recoveryStarted == null) recoveryStarted = now
+            if (everConnected && handshakeAfter == null) handshakeAfter = now
+            show(if (network == null) EngineEvent.WAITING_FOR_NETWORK else
+                if (everConnected) EngineEvent.RECONNECTING else EngineEvent.CONNECTING)
+        }
+
         while (true) {
-            val timeout = when {
-                waitingCaptcha -> checkNotNull(captchaDeadline) - clockMillis()
-                connected -> Long.MAX_VALUE
-                else -> deadline - clockMillis()
-            }
-            val signal = if (timeout > 0) withTimeoutOrNull(timeout) { signals.receive() } else null
+            val now = clockMillis()
+            val recoveryDeadline = recoveryStarted?.plus(recoveryTimeoutMillis) ?: Long.MAX_VALUE
+            val connectionDeadline = if (!everConnected && network != null && !waitingCaptcha) startDeadline else Long.MAX_VALUE
+            val manualDeadline = if (waitingCaptcha) checkNotNull(captchaDeadline) else Long.MAX_VALUE
+            val deadline = minOf(recoveryDeadline, connectionDeadline, manualDeadline)
+            val signal = if (deadline > now) withTimeoutOrNull(deadline - now) { signals.receive() } else null
             when (signal) {
-                null -> throw FreeTurnFailure(if (waitingCaptcha) FreeTurnError.CAPTCHA_TIMEOUT else FreeTurnError.TIMEOUT)
+                null -> throw FreeTurnFailure(when (deadline) {
+                    manualDeadline -> FreeTurnError.CAPTCHA_TIMEOUT
+                    recoveryDeadline -> FreeTurnError.RECOVERY_TIMEOUT
+                    else -> FreeTurnError.TIMEOUT
+                })
                 is FreeTurnSignal.Failed -> throw FreeTurnFailure(signal.code)
-                is FreeTurnSignal.Status -> if (!waitingCaptcha) {
-                    if (!connected && signal.transportReady && signal.handshake) {
-                        connected = true
-                        onEvent(id, EngineEvent.CONNECTED)
-                    } else if (connected && !signal.transportReady) {
-                        throw FreeTurnFailure(FreeTurnError.NETWORK)
+                is FreeTurnSignal.Network -> {
+                    val wasAvailable = network != null
+                    val changed = networkKnown && network != signal.route
+                    networkKnown = true
+                    network = signal.route
+                    if (network == null || (changed && everConnected)) {
+                        if (!everConnected && wasAvailable && !waitingCaptcha) {
+                            remainingStart = (startDeadline - now).coerceAtLeast(0)
+                        }
+                        if (everConnected && changed) handshakeAfter = now
+                        waitForRecovery(now)
+                    } else if (!wasAvailable) {
+                        if (!waitingCaptcha) startDeadline = now + remainingStart
+                        show(EngineEvent.CONNECTING)
+                    }
+                }
+                is FreeTurnSignal.Status -> if (networkKnown && network != null && !waitingCaptcha && signal.phase != "captcha") {
+                    val requiredAfter = handshakeAfter
+                    // The SDK reports a whole-second age, so compare time bounds rather than
+                    // treating two reports of the same handshake as independent samples.
+                    val upperBound = signal.handshakeAgeSec.takeIf { it >= 0 }
+                        ?.let { signal.observedAtMillis - it * 1000 }
+                    val fresh = requiredAfter == null || (upperBound != null &&
+                        (upperBound - 1000 >= requiredAfter ||
+                            previousHandshakeUpperBound?.let { upperBound - 1000 > it } == true))
+                    if (signal.phase == "connected" && signal.transportReady && signal.handshake && fresh) {
+                        everConnected = true
+                        recoveryStarted = null
+                        handshakeAfter = null
+                        previousHandshakeUpperBound = upperBound
+                        show(EngineEvent.CONNECTED)
+                    } else if (everConnected) {
+                        waitForRecovery(now)
                     }
                     Unit
                 }
                 is FreeTurnSignal.Captcha -> {
-                    val now = clockMillis()
                     if (signal.url.isEmpty()) {
                         if (waitingCaptcha) {
                             waitingCaptcha = false
                             captcha.close(id)
-                            deadline = now + remainingStart
+                            if (network != null) startDeadline = now + remainingStart
                         }
                         continue
                     }
@@ -128,8 +209,11 @@ internal class FreeTurnEngine(
                     }
                     if (captchaDeadline == null) captchaDeadline = now + captchaTimeoutMillis
                     if (captchaDeadline <= now) throw FreeTurnFailure(FreeTurnError.CAPTCHA_TIMEOUT)
-                    if (!waitingCaptcha && !connected) remainingStart = (deadline - now).coerceAtLeast(0)
+                    if (!waitingCaptcha && !everConnected && network != null) {
+                        remainingStart = (startDeadline - now).coerceAtLeast(0)
+                    }
                     waitingCaptcha = true
+                    if (network != null && everConnected) waitForRecovery(now)
                     captcha.show(id, signal.url, captchaDeadline) {
                         signals.trySend(FreeTurnSignal.Failed(FreeTurnError.CAPTCHA_CANCELLED))
                     }

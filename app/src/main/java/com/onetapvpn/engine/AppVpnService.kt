@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +18,7 @@ import com.onetapvpn.dispatcher.EngineDispatcher
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.ui.MainActivity
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +31,7 @@ class AppVpnService : VpnService() {
     companion object {
         private const val TAG = "AppVpnService"
         private const val CHANNEL_ID = "onetap_vpn"
-        private const val NOTIFICATION_ID = 2
+        private const val NOTIFICATION_ID = 1001
         private const val CAPTCHA_CHANNEL = "onetap_freeturn_verification"
         private const val CAPTCHA_NOTIFICATION = 3
 
@@ -40,6 +42,8 @@ class AppVpnService : VpnService() {
         internal const val EXTRA_CAPTCHA_ID = "freeturn_captcha_id"
         internal const val ACTION_CAPTCHA = "com.onetapvpn.action.FREETURN_CAPTCHA"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
+        private const val EXTRA_ATTEMPT = "vpn_attempt"
+        private val processToken = UUID.randomUUID().toString()
         private var processController: SessionController? = null
         private val freeTurnTickets = FreeTurnProfileTickets(SystemClock::elapsedRealtime)
 
@@ -72,17 +76,24 @@ class AppVpnService : VpnService() {
             }
         }
 
-        fun stop(context: Context) {
-            val intent = Intent(context, AppVpnService::class.java).apply {
+        internal fun states(context: Context) = controller(context).state
+
+        private fun disconnectIntent(context: Context, attemptId: Long) =
+            Intent(context, AppVpnService::class.java).apply {
                 action = ACTION_DISCONNECT
+                data = Uri.Builder().scheme("onetap").authority(processToken)
+                    .appendPath(attemptId.toString()).build()
+                putExtra(EXTRA_ATTEMPT, attemptId)
             }
-            context.startService(intent)
+
+        internal fun stop(context: Context, attemptId: Long) {
+            context.startService(disconnectIntent(context, attemptId))
         }
+
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var binding: VpnServiceBinding
-    private var lastCommandWasFreeTurn = false
 
     override fun onCreate() {
         super.onCreate()
@@ -94,17 +105,7 @@ class AppVpnService : VpnService() {
             }
 
             override fun showState(state: SessionState) {
-                val message = when (state.phase) {
-                    SessionPhase.IDLE -> "Отключено"
-                    SessionPhase.CONNECTING -> "Подключение…"
-                    SessionPhase.CONNECTED -> "Подключено: ${state.label}"
-                    SessionPhase.STOPPING -> "Остановка…"
-                    SessionPhase.ERROR -> "Ошибка подключения"
-                }
-                val error = state.error
-                if (lastCommandWasFreeTurn) AndroidFreeTurn.userError.value = error
-                if (error != null) Log.w(TAG, error)
-                updateNotification(if (error != null) "$message. $error" else message)
+                updateNotification(state)
             }
 
             override fun reportFailure(message: String) {
@@ -128,20 +129,17 @@ class AppVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
-            binding.stop(startId)
+            binding.stopAttempt(startId, intent.getLongExtra(EXTRA_ATTEMPT, -1L)
+                .takeIf { it > 0 && intent.data?.authority == processToken })
             return START_NOT_STICKY
         }
 
-        val accepted = binding.start(startId) {
+        binding.start(startId) {
             val ticket = intent?.getStringExtra(EXTRA_FREETURN_TICKET)
             if (ticket != null) {
-                lastCommandWasFreeTurn = true
-                freeTurnTickets.take(ticket).also { profile ->
-                    AndroidFreeTurn.userError.value = if (profile == null) "Запрос FreeTurn устарел." else null
-                }
+                freeTurnTickets.take(ticket)
+                    ?: throw SessionFailure("Запрос FreeTurn устарел.")
             } else {
-                lastCommandWasFreeTurn = false
-                AndroidFreeTurn.userError.value = null
                 vpnProfile(
                     intent?.getStringExtra(EXTRA_ENGINE),
                     intent?.getStringExtra(EXTRA_LINK),
@@ -149,7 +147,7 @@ class AppVpnService : VpnService() {
                 )?.takeUnless { it.engine == Engine.FREETURN }
             }
         }
-        return if (accepted) START_STICKY else START_NOT_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -176,7 +174,7 @@ class AppVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(text: String, attemptId: Long? = null): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
@@ -187,12 +185,26 @@ class AppVpnService : VpnService() {
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .apply {
+                if (attemptId != null) {
+                    val stop = PendingIntent.getService(
+                        this@AppVpnService, 0, disconnectIntent(this@AppVpnService, attemptId),
+                        PendingIntent.FLAG_IMMUTABLE
+                    )
+                    addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отключить", stop)
+                }
+            }
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotification(state: SessionState) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager?.notify(NOTIFICATION_ID, buildNotification(text))
+        val notification = buildNotification(state.displayText(), state.attemptId.takeIf { state.canDisconnect })
+        try {
+            manager?.notify(NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // Foreground operation and in-app controls remain available.
+        }
     }
 
     private fun showCaptchaNotification(request: FreeTurnCaptcha.Request?) {

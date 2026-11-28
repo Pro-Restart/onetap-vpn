@@ -98,6 +98,7 @@ class FreeTurnEngineTest {
         runCurrent()
         other.signal(FreeTurnSignal.Status(true, true))
         other.signal(FreeTurnSignal.Status(false, true))
+        other.signal(FreeTurnSignal.Failed(FreeTurnError.NETWORK))
         assertEquals(FreeTurnError.NETWORK, job2.await())
     }
 
@@ -122,6 +123,50 @@ class FreeTurnEngineTest {
         runCurrent()
         assertNull(captcha.state.value)
         assertEquals(listOf(11L), events)
+    }
+
+    @Test fun `network changes require a fresh handshake and keep the manual deadline`() = runTest {
+        val runner = FakeRunner()
+        val captcha = FreeTurnCaptcha()
+        val engine = engine(runner, captcha)
+        val events = mutableListOf<EngineEvent>()
+        val job = backgroundScope.async { failure { engine.connect(31) { _, event -> events += event } } }
+        runCurrent()
+        runner.signal(FreeTurnSignal.Status(true, true))
+        runCurrent()
+        advanceTimeBy(50)
+        runner.signal(FreeTurnSignal.Network(null))
+        runCurrent()
+        assertEquals(EngineEvent.WAITING_FOR_NETWORK, events.last())
+        runner.signal(FreeTurnSignal.Network("synthetic-new-path"))
+        runner.signal(FreeTurnSignal.Status(true, true, handshakeAgeSec = 10, observedAtMillis = 100))
+        runCurrent()
+        assertEquals(EngineEvent.RECONNECTING, events.last())
+        runner.signal(FreeTurnSignal.Status(true, true, handshakeAgeSec = 0, observedAtMillis = 1_200))
+        runCurrent()
+        assertEquals(EngineEvent.CONNECTED, events.last())
+        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
+        runCurrent()
+        val request = checkNotNull(captcha.state.value)
+        advanceTimeBy(400)
+        runner.signal(FreeTurnSignal.Network(null))
+        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
+        runCurrent()
+        assertEquals(EngineEvent.WAITING_FOR_NETWORK, events.last())
+        assertEquals(request.deadlineMillis, captcha.state.value?.deadlineMillis)
+        advanceTimeBy(601)
+        assertEquals(FreeTurnError.CAPTCHA_TIMEOUT, job.await())
+        assertNull(captcha.state.value)
+    }
+
+    @Test fun `unavailable network expires its own recovery window`() = runTest {
+        val runner = FakeRunner()
+        val job = async { failure { engine(runner).connect(12) { _, _ -> } } }
+        runCurrent()
+        runner.signal(FreeTurnSignal.Network(null))
+        runCurrent()
+        advanceTimeBy(120_001)
+        assertEquals(FreeTurnError.RECOVERY_TIMEOUT, job.await())
     }
 
     @Test fun `repeat challenge cannot extend its deadline`() = runTest {
@@ -227,7 +272,7 @@ class FreeTurnEngineTest {
         assertTrue(captcha.state.value != null)
         controller.connect(owner, ServerProfile(Engine.AMNEZIA_WG, "valid", "Fallback test"))
         runCurrent()
-        assertEquals(SessionPhase.STOPPING, owner.state.value.phase)
+        assertEquals(SessionPhase.DISCONNECTING, owner.state.value.phase)
         assertNull(captcha.state.value)
         runner.released.complete(true)
         runCurrent()
@@ -277,7 +322,7 @@ class FreeTurnEngineTest {
         runCurrent()
         controller.connect(owner, ServerProfile(Engine.FREETURN, "synthetic", "FreeTurn"))
         runCurrent()
-        assertEquals(SessionPhase.STOPPING, owner.state.value.phase)
+        assertEquals(SessionPhase.DISCONNECTING, owner.state.value.phase)
         assertEquals(1, legacyStarts)
         assertEquals(1, runner.stops)
         runner.released.complete(true)

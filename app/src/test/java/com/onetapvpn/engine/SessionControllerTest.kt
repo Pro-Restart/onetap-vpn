@@ -60,7 +60,7 @@ class SessionControllerTest {
         controller.connect(owner, profile("invalid"))
         runCurrent()
 
-        assertEquals(previous.copy(error = "Неверный профиль."), owner.state.value)
+        assertEquals(previous.copy(failure = SessionProblem(SessionError.ENGINE, "Неверный профиль.")), owner.state.value)
         assertEquals(0, first.stops)
     }
 
@@ -145,7 +145,7 @@ class SessionControllerTest {
         assertFalse(stop.isCompleted)
         engine.publish(EngineEvent.CONNECTED)
         runCurrent()
-        assertEquals(SessionPhase.STOPPING, owner.state.value.phase)
+        assertEquals(SessionPhase.DISCONNECTING, owner.state.value.phase)
         released.complete(StopResult.RELEASED)
         runCurrent()
         assertEquals(StopResult.RELEASED, stop.await())

@@ -5,6 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -12,14 +16,17 @@ import android.os.Process
 import android.os.SystemClock
 import com.onetapvpn.BuildConfig
 import com.freeturn.core.mobile.Mobile
+import com.onetapvpn.parser.FreeTurnMode
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.MutableStateFlow
 
 internal object AndroidFreeTurn {
     val captcha = FreeTurnCaptcha()
     val activityVisible = MutableStateFlow(false)
-    val userError = MutableStateFlow<String?>(null)
 
     @Volatile private var currentHost: WeakReference<AppVpnService>? = null
 
@@ -50,11 +57,54 @@ internal object AndroidFreeTurn {
         }
         return FreeTurnEngine(parsed.mode, { events ->
             AndroidFreeTurnRun(context, host, settings, parsed.coreConfig, events)
-        }, captcha, SystemClock::elapsedRealtime)
+        }, captcha, SystemClock::elapsedRealtime, networkAvailable = externalNetwork(context, parsed.mode == FreeTurnMode.RELAY))
     }
 
     private fun fail(code: FreeTurnError): Nothing = throw FreeTurnFailure(code)
 }
+
+private fun externalNetwork(context: Context, requireInternet: Boolean) = callbackFlow<Set<Network>?> {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    if (manager == null) {
+        trySend(null)
+        close()
+        return@callbackFlow
+    }
+    val networks = mutableSetOf<Network>()
+    val guard = Any()
+    val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            synchronized(guard) {
+                if (isExternal(caps, requireInternet)) networks.add(network)
+                else networks.remove(network)
+                trySend(networks.toSet().takeIf { it.isNotEmpty() })
+            }
+        }
+
+        override fun onLost(network: Network) {
+            synchronized(guard) {
+                networks.remove(network)
+                trySend(networks.toSet().takeIf { it.isNotEmpty() })
+            }
+        }
+    }
+    val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).apply {
+        if (requireInternet) addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.build()
+    synchronized(guard) {
+        manager.registerNetworkCallback(request, callback)
+        @Suppress("DEPRECATION")
+        networks.addAll(manager.allNetworks.filter {
+            manager.getNetworkCapabilities(it)?.let { caps -> isExternal(caps, requireInternet) } == true
+        })
+        trySend(networks.toSet().takeIf { it.isNotEmpty() })
+    }
+    awaitClose { manager.unregisterNetworkCallback(callback) }
+}.distinctUntilChanged()
+
+private fun isExternal(caps: NetworkCapabilities, requireInternet: Boolean) =
+    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+        (!requireInternet || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
 
 private class TunSettings(val addresses: String, val routes: String, val dns: String, val mtu: Int) {
     fun establish(host: AppVpnService): ParcelFileDescriptor {
@@ -100,8 +150,8 @@ private class AndroidFreeTurnRun(
             synchronized(guard) { !closing && host.get()?.protect(fd.fd) == true }
         }
 
-        override fun status(transportReady: Boolean, handshake: Boolean) =
-            signal(FreeTurnSignal.Status(transportReady, handshake))
+        override fun status(phase: String, transportReady: Boolean, handshakeAgeSec: Long, observedAtMillis: Long) =
+            signal(FreeTurnSignal.Status(transportReady, handshakeAgeSec >= 0, phase, handshakeAgeSec, observedAtMillis))
 
         override fun failed(code: Int) = signal(FreeTurnSignal.Failed(FreeTurnError.entries.getOrElse(code) { FreeTurnError.START }))
 

@@ -5,7 +5,7 @@ import android.util.Log
 import com.adguard.trusttunnel.AppNotifier
 import com.adguard.trusttunnel.DeepLink
 import com.adguard.trusttunnel.VpnService as TrustTunnelVpnService
-import com.adguard.trusttunnel.VpnState
+import com.adguard.trusttunnel.VpnConfigStorage
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 
@@ -26,21 +26,37 @@ internal class TrustTunnelEngine(context: Context) {
             if (!initialized) {
                 TrustTunnelVpnService.initialize(context)
                 val logFile = File(context.filesDir, "trusttunnel_query_log.dat")
-                TrustTunnelVpnService.setAppNotifier(logFile, processNotifier)
+                val registration = processNotifier.attach(skipSnapshot = true) {
+                    notify(TrustTunnelEvent.LegacyState(it))
+                }
+                try {
+                    TrustTunnelVpnService.setAppNotifier(logFile, processNotifier)
+                } catch (e: Exception) {
+                    registration.close()
+                    throw e
+                }
                 initialized = true
+                return registration
             }
-            return processNotifier.attach {
-                if (it == VpnState.CONNECTED.code) notify(TrustTunnelEvent.LegacyConnected)
-            }
+            return processNotifier.attach { notify(TrustTunnelEvent.LegacyState(it)) }
         }
 
         override fun start(id: Long, config: String) {
             Log.d(TAG, "Starting TrustTunnel (prepared config length=${config.length})")
-            TrustTunnelVpnService.start(context, config, fallIntoRecovery = false)
+            try {
+                TrustTunnelVpnService.start(context, config, fallIntoRecovery = false)
+            } finally {
+                // The explicit SDK start intent already carries the configuration.
+                VpnConfigStorage(context).clear()
+            }
         }
 
         override fun stop(id: Long): TrustTunnelStop {
-            TrustTunnelVpnService.stop(context)
+            try {
+                TrustTunnelVpnService.stop(context)
+            } finally {
+                VpnConfigStorage(context).clear()
+            }
             return TrustTunnelStop.LEGACY_REQUESTED
         }
     }
@@ -54,9 +70,11 @@ internal class TrustTunnelEngine(context: Context) {
 // SDK 1.3.0 retains this object for the process. Its delegate is scoped to one attempt.
 internal class LegacyTrustTunnelNotifier : AppNotifier {
     private var listener: ((Int) -> Unit)? = null
+    private var skipSnapshot = false
 
     @Synchronized
-    fun attach(deliver: (Int) -> Unit): AutoCloseable {
+    fun attach(skipSnapshot: Boolean = false, deliver: (Int) -> Unit): AutoCloseable {
+        if (skipSnapshot) this.skipSnapshot = true
         listener = deliver
         return AutoCloseable {
             synchronized(this) {
@@ -67,6 +85,10 @@ internal class LegacyTrustTunnelNotifier : AppNotifier {
 
     @Synchronized
     override fun onStateChanged(state: Int) {
+        if (skipSnapshot) {
+            skipSnapshot = false
+            return
+        }
         listener?.invoke(state)
     }
 

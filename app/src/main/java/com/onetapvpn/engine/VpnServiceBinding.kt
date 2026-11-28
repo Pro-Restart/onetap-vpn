@@ -49,7 +49,9 @@ internal class VpnServiceBinding(
             }
             controller.connect(owner, profile)
             return true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            controller.reportCommandFailure(owner, (e as? SessionFailure)?.problem
+                ?: SessionProblem(SessionError.START, "Не удалось запустить VPN по полученной команде."))
             actions.reportFailure("Не удалось запустить VPN по полученной команде.")
             if (!foreground) stop()
             return false
@@ -59,6 +61,20 @@ internal class VpnServiceBinding(
     fun stop(id: Int = startId) {
         startId = id
         close(revoked = false)
+    }
+
+    fun stopAttempt(id: Int, attemptId: Long?) {
+        startId = id
+        if (!foreground) {
+            if (!closing) stop()
+            return
+        }
+        if (attemptId == null || closing || detached) return
+        scope.launch {
+            val result = controller.disconnectAttempt(owner, attemptId) ?: return@launch
+            closing = true
+            finish(result)
+        }
     }
 
     fun revoke() = close(revoked = true)
@@ -77,19 +93,22 @@ internal class VpnServiceBinding(
         closing = true
         val result = if (revoked) controller.revoke(owner) else controller.disconnect(owner)
         finishing = scope.launch {
-            val stop = result.await()
-            if (canUpdateService()) {
+            finish(result.await())
+        }
+    }
+
+    private fun finish(stop: StopResult) {
+        if (canUpdateService()) {
+            try {
+                if (stop == StopResult.FAILED || stop == StopResult.TIMED_OUT) {
+                    actions.reportFailure("Остановка VPN не подтверждена.")
+                }
+            } finally {
                 try {
-                    if (stop == StopResult.FAILED || stop == StopResult.TIMED_OUT) {
-                        actions.reportFailure("Остановка VPN не подтверждена.")
-                    }
+                    removeNotification()
                 } finally {
-                    try {
-                        removeNotification()
-                    } finally {
-                        foreground = false
-                        actions.stopService(startId)
-                    }
+                    foreground = false
+                    actions.stopService(startId)
                 }
             }
         }

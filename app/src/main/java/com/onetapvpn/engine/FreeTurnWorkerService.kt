@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import com.freeturn.core.mobile.EventSink
 import com.freeturn.core.mobile.Mobile
 import java.util.concurrent.atomic.AtomicBoolean
@@ -81,8 +82,10 @@ class FreeTurnWorkerService : Service() {
                     host.failed(FreeTurnError.NETWORK.ordinal)
                     return
                 }
+                val sampledAt = SystemClock.elapsedRealtime()
                 val tunnel = Mobile.tunnelStats()
-                host.status(state.streams > 0, tunnel.up && tunnel.handshakeAgeSec >= 0)
+                host.status(state.state, state.streams > 0, if (tunnel.up) tunnel.handshakeAgeSec else -1,
+                    sampledAt)
                 delay(200)
             }
         } catch (_: Exception) {

@@ -29,7 +29,7 @@ class TrustTunnelConnectionTest {
         assertTrue(toml.startsWith("vpn_mode = \"general\"\n"))
         assertTrue(syntheticTrustTunnelEndpoint in toml)
         assertEquals(1350L, checkNotNull(VpnServiceConfig.parseToml(toml)).listener.tun.mtuSize)
-        sdk.emit(TrustTunnelEvent.LegacyConnected)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTED.code))
         sdk.emit(TrustTunnelEvent.Scoped(id + 1, TrustTunnelEvent.State.CONNECTED))
         runCurrent()
         assertEquals(SessionPhase.CONNECTING, owner.state.value.phase)
@@ -118,7 +118,7 @@ class TrustTunnelConnectionTest {
         assertEquals(listOf(id), sdk.stops)
         sdk.emit(TrustTunnelEvent.Scoped(id + 1, TrustTunnelEvent.State.RELEASED))
         sdk.emit(TrustTunnelEvent.Scoped(id, TrustTunnelEvent.State.DOWN))
-        sdk.emit(TrustTunnelEvent.LegacyConnected)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTED.code))
         runCurrent()
         assertFalse(stop.isCompleted)
         sdk.emit(TrustTunnelEvent.Scoped(id, TrustTunnelEvent.State.RELEASED))
@@ -157,7 +157,22 @@ class TrustTunnelConnectionTest {
     fun legacyRuntimeUsesItsExistingConnectionSignalAndReportsOnlyStopRequested() = runTest {
         val sdk = FakeTrustTunnelSdk(usesLegacyEvents = true)
         val (controller, owner) = start(sdk)
-        sdk.emit(TrustTunnelEvent.LegacyConnected)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTED.code))
+        sdk.emit(TrustTunnelEvent.LegacyState(999))
+        runCurrent()
+        assertEquals(SessionPhase.CONNECTING, owner.state.value.phase)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTING.code))
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTED.code))
+        runCurrent()
+        assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.WAITING_FOR_NETWORK.code))
+        runCurrent()
+        assertEquals(SessionPhase.WAITING_FOR_NETWORK, owner.state.value.phase)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.WAITING_RECOVERY.code))
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.RECOVERING.code))
+        runCurrent()
+        assertEquals(SessionPhase.RECONNECTING, owner.state.value.phase)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.CONNECTED.code))
         runCurrent()
         assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
         val stop = controller.disconnect(owner)
@@ -197,6 +212,47 @@ class TrustTunnelConnectionTest {
         notifier.onStateChanged(VpnState.CONNECTED.code)
         assertEquals(1, old)
         assertEquals(1, next)
+    }
+
+    @Test
+    fun registrationDropsSnapshotAndUnexpectedDisconnectFails() = runTest {
+        val notifier = LegacyTrustTunnelNotifier()
+        var delivered = 0
+        val registration = notifier.attach(skipSnapshot = true) { delivered++ }
+        notifier.onStateChanged(VpnState.CONNECTED.code)
+        assertEquals(0, delivered)
+        notifier.onStateChanged(VpnState.CONNECTING.code)
+        assertEquals(1, delivered)
+        registration.close()
+
+        val sdk = FakeTrustTunnelSdk(usesLegacyEvents = true)
+        val (_, owner) = start(sdk)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.DISCONNECTED.code))
+        runCurrent()
+        assertEquals(SessionPhase.ERROR, owner.state.value.phase)
+        assertEquals(SessionError.NETWORK, owner.state.value.failure?.kind)
+        assertEquals(1, sdk.stops.size)
+    }
+
+    @Test
+    fun waitingAndRecoveryShareOneDeadlineAcrossSdkEvents() = runTest {
+        val sdk = FakeTrustTunnelSdk(usesLegacyEvents = true)
+        val sessions = TrustTunnelSessions(sdk, StandardTestDispatcher(testScheduler), 50, 120) {
+            testScheduler.currentTime
+        }
+        val controller = SessionController(backgroundScope, { sessions.prepare(link) })
+        val owner = controller.attach()
+        controller.connect(owner, profile())
+        runCurrent()
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.WAITING_FOR_NETWORK.code))
+        runCurrent()
+        advanceTimeBy(100)
+        sdk.emit(TrustTunnelEvent.LegacyState(VpnState.RECOVERING.code))
+        runCurrent()
+        assertEquals(SessionPhase.RECONNECTING, controller.state.value.phase)
+        advanceTimeBy(21)
+        assertEquals(SessionError.RECOVERY_TIMEOUT, controller.state.value.failure?.kind)
+        assertEquals(1, sdk.stops.size)
     }
 
     private fun TestScope.start(sdk: FakeTrustTunnelSdk): Pair<SessionController, SessionController.Owner> {

@@ -15,14 +15,35 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal enum class SessionPhase { IDLE, CONNECTING, CONNECTED, STOPPING, ERROR }
+internal enum class SessionPhase { IDLE, CONNECTING, WAITING_FOR_NETWORK, CONNECTED, RECONNECTING, DISCONNECTING, ERROR }
 
 internal data class SessionState(
     val phase: SessionPhase = SessionPhase.IDLE,
     val attemptId: Long? = null,
     val label: String? = null,
-    val error: String? = null
-)
+    val failure: SessionProblem? = null
+) {
+    val error get() = failure?.message
+    val canDisconnect get() = attemptId != null && phase in setOf(
+        SessionPhase.CONNECTING, SessionPhase.WAITING_FOR_NETWORK, SessionPhase.CONNECTED, SessionPhase.RECONNECTING
+    )
+}
+
+internal enum class SessionError { INVALID_PROFILE, START, PERMISSION, NETWORK, RECOVERY_TIMEOUT, STOP_UNCONFIRMED, ENGINE }
+internal data class SessionProblem(val kind: SessionError, val message: String)
+
+internal fun SessionState.displayText(): String {
+    val status = when (phase) {
+        SessionPhase.IDLE -> "Отключено"
+        SessionPhase.CONNECTING -> "Подключение…"
+        SessionPhase.WAITING_FOR_NETWORK -> "Ожидание сети…"
+        SessionPhase.CONNECTED -> "Подключено"
+        SessionPhase.RECONNECTING -> "Восстановление соединения…"
+        SessionPhase.DISCONNECTING -> "Отключение…"
+        SessionPhase.ERROR -> "Ошибка VPN"
+    }
+    return error?.let { "$status. $it" } ?: status
+}
 
 internal enum class StopResult {
     RELEASED,
@@ -32,14 +53,17 @@ internal enum class StopResult {
     TIMED_OUT
 }
 
-internal enum class EngineEvent { CONNECTED, DOWN }
+internal enum class EngineEvent { CONNECTING, WAITING_FOR_NETWORK, CONNECTED, RECONNECTING, DOWN }
 
 internal interface PreparedVpnSession {
+    val reportsConnectionState: Boolean get() = false
     suspend fun connect(id: Long, onEvent: (Long, EngineEvent) -> Unit)
     suspend fun disconnect(id: Long): StopResult
 }
 
-internal open class SessionFailure(val userMessage: String) : IllegalStateException(userMessage)
+internal open class SessionFailure(val userMessage: String, val kind: SessionError = SessionError.ENGINE) : IllegalStateException(userMessage) {
+    val problem get() = SessionProblem(kind, userMessage)
+}
 
 internal class SessionController(
     private val scope: CoroutineScope,
@@ -64,12 +88,14 @@ internal class SessionController(
         var stopTimer: Job? = null
         var stopping = false
         var stopResult: StopResult? = null
-        var connectionError: String? = null
+        var connectionError: SessionProblem? = null
     }
 
     private val commands = Channel<() -> Unit>(Channel.UNLIMITED)
     private val latestOwner = AtomicReference<Owner?>()
     private val attemptIds = AtomicLong()
+    private val updates = MutableStateFlow(SessionState())
+    val state = updates.asStateFlow()
     private var owner: Owner? = null
     private var pending: Request? = null
     private var next: Candidate? = null
@@ -88,6 +114,7 @@ internal class SessionController(
         enqueue {
             owner?.let(::finishOwner)
             owner = attached
+            updates.value = attached.state.value
         }
         return attached
     }
@@ -98,7 +125,7 @@ internal class SessionController(
         if (this.owner !== owner) return@enqueue
         val attempt = active
         if (attempt?.stopResult != null) {
-            owner.stateUpdates.value = SessionState(SessionPhase.ERROR, error = STOP_UNCONFIRMED)
+            publish(owner, SessionState(SessionPhase.ERROR, failure = STOP_UNCONFIRMED))
             return@enqueue
         }
         pending?.job?.cancel()
@@ -111,14 +138,34 @@ internal class SessionController(
             } catch (e: CancellationException) {
                 enqueue { preparationFailed(request, null) }
             } catch (e: Exception) {
-                enqueue { preparationFailed(request, (e as? SessionFailure)?.userMessage ?: INVALID_PROFILE) }
+                enqueue { preparationFailed(request, (e as? SessionFailure)?.problem ?: INVALID_PROFILE) }
             }
         }
     }
 
     fun disconnect(owner: Owner): CompletableDeferred<StopResult> = end(owner)
 
+    suspend fun disconnectAttempt(owner: Owner, id: Long): StopResult? {
+        val accepted = CompletableDeferred<Boolean>()
+        enqueue {
+            val attempt = active
+            val matches = this.owner === owner && attempt != null && attempt.owner === owner && attempt.id == id &&
+                !attempt.stopping
+            if (matches) finishOwner(owner)
+            accepted.complete(matches)
+        }
+        return if (accepted.await()) owner.stopResult.await() else null
+    }
+
     fun revoke(owner: Owner): CompletableDeferred<StopResult> = end(owner)
+
+    fun reportCommandFailure(owner: Owner, problem: SessionProblem) = enqueue {
+        if (this.owner === owner) {
+            val current = owner.state.value
+            publish(owner, if (active?.owner === owner) current.copy(failure = problem)
+                else SessionState(SessionPhase.ERROR, failure = problem))
+        }
+    }
 
     fun detach(owner: Owner) {
         latestOwner.compareAndSet(owner, null)
@@ -152,8 +199,8 @@ internal class SessionController(
         val attempt = active
         when {
             attempt == null -> start(candidate)
-            attempt.stopResult != null -> request.owner.stateUpdates.value =
-                SessionState(SessionPhase.ERROR, error = STOP_UNCONFIRMED)
+            attempt.stopResult != null -> publish(request.owner,
+                SessionState(SessionPhase.ERROR, failure = STOP_UNCONFIRMED))
             else -> {
                 next = candidate
                 beginStop(attempt)
@@ -161,13 +208,13 @@ internal class SessionController(
         }
     }
 
-    private fun preparationFailed(request: Request, error: String?) {
+    private fun preparationFailed(request: Request, error: SessionProblem?) {
         if (pending !== request) return
         pending = null
         if (error == null) return
         val previous = request.owner.stateUpdates.value
-        request.owner.stateUpdates.value = if (active?.owner === request.owner) previous.copy(error = error)
-        else SessionState(SessionPhase.ERROR, error = error)
+        publish(request.owner, if (active?.owner === request.owner) previous.copy(failure = error)
+        else SessionState(SessionPhase.ERROR, failure = error))
     }
 
     private fun start(candidate: Candidate) {
@@ -178,11 +225,11 @@ internal class SessionController(
         attempt.connectJob = scope.launch {
             try {
                 candidate.engine.connect(attempt.id, ::report)
-                enqueue { connected(attempt) }
+                if (!candidate.engine.reportsConnectionState) enqueue { connected(attempt) }
             } catch (_: CancellationException) {
                 enqueue { if (active === attempt) beginStop(attempt) }
             } catch (e: Exception) {
-                val message = (e as? SessionFailure)?.userMessage ?: CONNECT_FAILED
+                val message = (e as? SessionFailure)?.problem ?: CONNECT_FAILED
                 enqueue {
                     if (active === attempt && !attempt.stopping) {
                         attempt.connectionError = message
@@ -194,9 +241,12 @@ internal class SessionController(
     }
 
     private fun report(id: Long, event: EngineEvent) = enqueue {
-        val attempt = active?.takeIf { it.id == id } ?: return@enqueue
+        val attempt = active?.takeIf { it.id == id && !it.stopping } ?: return@enqueue
         when (event) {
             EngineEvent.CONNECTED -> connected(attempt)
+            EngineEvent.CONNECTING -> show(attempt, SessionPhase.CONNECTING)
+            EngineEvent.WAITING_FOR_NETWORK -> show(attempt, SessionPhase.WAITING_FOR_NETWORK)
+            EngineEvent.RECONNECTING -> show(attempt, SessionPhase.RECONNECTING)
             EngineEvent.DOWN -> {
                 if (!attempt.stopping) attempt.connectionError = CONNECT_FAILED
                 beginStop(attempt)
@@ -211,7 +261,7 @@ internal class SessionController(
     private fun beginStop(attempt: Attempt) {
         if (attempt.stopping) return
         attempt.stopping = true
-        show(attempt, SessionPhase.STOPPING, attempt.connectionError)
+        show(attempt, SessionPhase.DISCONNECTING, attempt.connectionError)
         attempt.stopTimer = scope.launch {
             delay(stopTimeoutMillis)
             enqueue { stopFinished(attempt, StopResult.TIMED_OUT) }
@@ -253,19 +303,25 @@ internal class SessionController(
                 next = null
                 pending?.job?.cancel()
                 pending = null
-                val message = attempt.connectionError?.let { "$it $STOP_UNCONFIRMED" } ?: STOP_UNCONFIRMED
+                val message = attempt.connectionError?.let { STOP_UNCONFIRMED.copy(message = "${it.message} ${STOP_UNCONFIRMED.message}") } ?: STOP_UNCONFIRMED
                 show(attempt, SessionPhase.ERROR, message)
                 if (candidateOwner != null && candidateOwner !== attempt.owner && owner === candidateOwner) {
-                    candidateOwner.stateUpdates.value = SessionState(SessionPhase.ERROR, error = STOP_UNCONFIRMED)
+                    publish(candidateOwner, SessionState(SessionPhase.ERROR, failure = STOP_UNCONFIRMED))
                 }
             }
         }
     }
 
-    private fun show(attempt: Attempt, phase: SessionPhase, error: String? = null) {
-        attempt.owner.stateUpdates.value = SessionState(
+    private fun show(attempt: Attempt, phase: SessionPhase, error: SessionProblem? = null) {
+        publish(attempt.owner, SessionState(
             phase, attempt.id, attempt.candidate.request.label, error
-        )
+        ))
+    }
+
+    private fun publish(owner: Owner, value: SessionState) {
+        owner.stateUpdates.value = value
+        val latest = latestOwner.get()
+        if (latest === owner || latest == null) updates.value = value
     }
 
     private fun enqueue(command: () -> Unit) {
@@ -273,8 +329,8 @@ internal class SessionController(
     }
 
     private companion object {
-        const val INVALID_PROFILE = "Не удалось проверить VPN-профиль."
-        const val CONNECT_FAILED = "Не удалось подключить VPN."
-        const val STOP_UNCONFIRMED = "Остановка VPN не подтверждена."
+        val INVALID_PROFILE = SessionProblem(SessionError.INVALID_PROFILE, "Не удалось проверить VPN-профиль.")
+        val CONNECT_FAILED = SessionProblem(SessionError.START, "Не удалось подключить VPN.")
+        val STOP_UNCONFIRMED = SessionProblem(SessionError.STOP_UNCONFIRMED, "Остановка VPN не подтверждена.")
     }
 }
