@@ -1,3 +1,6 @@
+import java.net.URI
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -23,6 +26,8 @@ android {
     }
 
     buildFeatures {
+        aidl = true
+        buildConfig = true
         compose = true
     }
     compileOptions {
@@ -32,6 +37,53 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+}
+
+val freeTurnArchive = layout.buildDirectory.file("freeturn/v4.2.1/freeturn.aar")
+val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
+    val expected = "00664779fb72bf1015e8675db7c074354a93c04919a93a7643129c47d68df02c"
+    val url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.2.1/freeturn.aar"
+    val offline = gradle.startParameter.isOffline
+    outputs.file(freeTurnArchive)
+    outputs.upToDateWhen { false }
+
+    doLast {
+        val archive = freeTurnArchive.get().asFile
+        fun verified(file: File): Boolean {
+            if (!file.isFile) return false
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { stream ->
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count == -1) break
+                    digest.update(buffer, 0, count)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) } == expected
+        }
+
+        if (!verified(archive)) {
+            if (offline) {
+                throw GradleException("FreeTurn v4.2.1 needs a verified AAR at ${archive.path} for an offline build.")
+            }
+            archive.parentFile.mkdirs()
+            val pending = temporaryDir.resolve("freeturn.aar")
+            try {
+                val connection = URI(url).toURL().openConnection().apply {
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                }
+                connection.getInputStream().use { input ->
+                    pending.outputStream().use { output -> input.copyTo(output) }
+                }
+                check(verified(pending)) { "Unexpected SHA-256 for the FreeTurn AAR." }
+                pending.copyTo(archive, overwrite = true)
+            } finally {
+                pending.delete()
+            }
+        }
     }
 }
 
@@ -47,6 +99,8 @@ dependencies {
 
     implementation("com.adguard.trusttunnel:trusttunnel-client-android:1.3.0")
     implementation("com.akuleshov7:ktoml-core:0.7.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation(files(freeTurnArchive).builtBy(prepareFreeTurnAar))
 
 implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

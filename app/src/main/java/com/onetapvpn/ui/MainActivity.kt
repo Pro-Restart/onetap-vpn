@@ -19,6 +19,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
+import com.onetapvpn.engine.AndroidFreeTurn
+import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
 
@@ -29,6 +31,8 @@ class MainActivity : ComponentActivity() {
     private var statusMessageState = mutableStateOf("Загрузите файл со ссылками")
 
     private var pendingProfile: ServerProfile? = null
+    private var resumed by mutableStateOf(false)
+    private var blockedCaptcha by mutableStateOf<Long?>(null)
 
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.GetContent()
@@ -53,34 +57,72 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        readCaptchaAction(intent)
         setContent {
+            val captcha by AndroidFreeTurn.captcha.state.collectAsState()
+            val freeTurnError by AndroidFreeTurn.userError.collectAsState()
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MainScreen(
                         profiles = profilesState.value,
                         selectedProfile = selectedProfileState.value,
-                        statusMessage = statusMessageState.value,
+                        statusMessage = freeTurnError?.takeIf { selectedProfileState.value?.engine == Engine.FREETURN }
+                            ?: statusMessageState.value,
                         onPickFile = { filePicker.launch("text/plain") },
                         onSelectProfile = { selectedProfileState.value = it },
-                        onConnectClick = { requestConnect() }
+                        onConnectClick = { requestConnect() },
+                        onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
+                            { blockedCaptcha = null }
+                        } else null
                     )
+                    captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
+                        FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
+                    }
                 }
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readCaptchaAction(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        AndroidFreeTurn.activityVisible.value = true
+    }
+
+    override fun onPause() {
+        resumed = false
+        AndroidFreeTurn.activityVisible.value = false
+        super.onPause()
+    }
+
+    private fun readCaptchaAction(intent: Intent?) {
+        val request = AndroidFreeTurn.captcha.state.value
+        blockedCaptcha = request?.id?.takeIf {
+            intent?.action == AppVpnService.ACTION_CAPTCHA && intent.getLongExtra(AppVpnService.EXTRA_CAPTCHA_ID, -1L) != it
+        }
+    }
+
     private fun loadProfilesFrom(uri: Uri) {
+        AndroidFreeTurn.userError.value = null
         try {
             val content = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
                 ?: run { statusMessageState.value = "Не удалось прочитать файл"; return }
 
-            val parsed = LinkParser.parse(content)
+            val report = LinkParser.parseWithReport(content)
+            val parsed = report.profiles
             profilesState.value = parsed
             selectedProfileState.value = parsed.firstOrNull()
-            statusMessageState.value = if (parsed.isEmpty())
-                "Ни одна ссылка не распознана" else "Распознано профилей: ${parsed.size}"
-        } catch (e: Exception) {
-            statusMessageState.value = "Ошибка чтения файла: ${e.message}"
+            val count = if (parsed.isEmpty()) "Ни одна ссылка не распознана" else "Распознано профилей: ${parsed.size}"
+            val errors = report.freeTurnErrors.groupingBy { it }.eachCount()
+                .entries.joinToString("\n") { "${it.key.message} (${it.value})" }
+            statusMessageState.value = listOf(count, errors).filter { it.isNotEmpty() }.joinToString("\n")
+        } catch (_: Exception) {
+            statusMessageState.value = "Не удалось прочитать файл"
         }
     }
 
@@ -103,8 +145,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVpn(profile: ServerProfile) {
-        AppVpnService.start(this, profile)
-        statusMessageState.value = "Запуск подключения через ${profile.engine}…"
+        try {
+            AndroidFreeTurn.userError.value = null
+            AppVpnService.start(this, profile)
+            statusMessageState.value = "Запуск подключения через ${profile.engine}…"
+        } catch (e: Exception) {
+            if (profile.engine != Engine.FREETURN) throw e
+            statusMessageState.value = "Не удалось запустить подключение FreeTurn."
+        }
     }
 }
 
@@ -115,7 +163,8 @@ fun MainScreen(
     statusMessage: String,
     onPickFile: () -> Unit,
     onSelectProfile: (ServerProfile) -> Unit,
-    onConnectClick: () -> Unit
+    onConnectClick: () -> Unit,
+    onOpenCaptcha: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -147,6 +196,8 @@ fun MainScreen(
         }
 
         Text(statusMessage, modifier = Modifier.padding(vertical = 12.dp))
+
+        if (onOpenCaptcha != null) TextButton(onClick = onOpenCaptcha) { Text("Открыть ручную проверку") }
 
         Button(
             onClick = onConnectClick,

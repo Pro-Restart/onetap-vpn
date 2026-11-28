@@ -36,8 +36,16 @@ TUN-интерфейс не создавался.
 |---|---|
 | **TrustTunnel** | Должен заработать — полная реализация на основе реверс-инжиниринга. Требует проверки на реальном сервере (адресация TUN — `10.64.0.2/32`, full-tunnel маршрут — **предположение**, не вычитано из оригинального кода, см. комментарии в `TrustTunnelEngine.kt`) |
 | **AmneziaWG** | Работает для конфигов в виде текста `[Interface]/[Peer]`. Компактные ссылки `wg://`/`amnezia://` — **не реализовано**, требуют отдельного реверса формата кодирования |
-| **Xray/sing-box** | Не реализовано — честная заглушка с понятной ошибкой вместо тихого зависания. Следующий шаг — реверсить `libgojni.so` тем же методом, что и TrustTunnel |
-| **FreeTurn** | Частично — транспорт (Go-бинарник) запускается, но связка с WireGuard поверх него не собрана в один пайплайн |
+| **Xray/sing-box** | Заглушка с сообщением об отсутствии поддержки. |
+| **FreeTurn** | Direct доступен в debug-сборке на ARM. Для Relay реализован интерфейс ручной проверки, запуск заблокирован из-за ограничения локальной страницы капчи в SDK v4.2.1. |
+
+## FreeTurn
+
+Поддерживаемые ABI SDK — `arm64-v8a` и `armeabi-v7a`. На эмуляторе `x86_64` FreeTurn сообщает о несовместимости до загрузки JNI. Android-приёмка Direct на реальном устройстве ещё не выполнена.
+
+При сборке Gradle получает официальный `freeturn.aar` v4.2.1 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v4.2.1/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v4.2.1)
+
+FreeTurn запускает ядро в отдельном процессе. Перед переключением OneTap запрашивает остановку и ждёт подтверждения завершения процесса. Профиль `freeturn://` должен содержать встроенный WG/AWG-конфиг. Отдельная ссылка на звонок помечается как неполный профиль.
 
 ## Важно перед тестированием
 
@@ -71,7 +79,8 @@ app/src/main/java/com/onetapvpn/
 │   ├── TrustTunnelEngine.kt     — рабочая реализация
 │   ├── AmneziaWgEngine.kt       — официальный WireGuard-android
 │   ├── XraySingboxEngine.kt     — честная заглушка
-│   ├── FreeTurnEngine.kt        — частичная реализация
+│   ├── FreeTurnEngine.kt        — состояния FreeTurn и подтверждение остановки
+│   ├── FreeTurnWorkerService.kt — ядро FreeTurn в отдельном процессе
 │   └── AppVpnService.kt         — исправленный VpnService
 ├── dispatcher/EngineDispatcher.kt
 └── ui/MainActivity.kt           — добавлен обязательный VpnService.prepare()

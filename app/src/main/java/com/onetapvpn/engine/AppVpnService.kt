@@ -8,15 +8,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.onetapvpn.dispatcher.EngineDispatcher
+import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class AppVpnService : VpnService() {
@@ -25,12 +30,18 @@ class AppVpnService : VpnService() {
         private const val TAG = "AppVpnService"
         private const val CHANNEL_ID = "onetap_vpn"
         private const val NOTIFICATION_ID = 2
+        private const val CAPTCHA_CHANNEL = "onetap_freeturn_verification"
+        private const val CAPTCHA_NOTIFICATION = 3
 
         private const val EXTRA_ENGINE = "engine"
         private const val EXTRA_LINK = "raw_link"
         private const val EXTRA_LABEL = "label"
+        private const val EXTRA_FREETURN_TICKET = "freeturn_ticket"
+        internal const val EXTRA_CAPTCHA_ID = "freeturn_captcha_id"
+        internal const val ACTION_CAPTCHA = "com.onetapvpn.action.FREETURN_CAPTCHA"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
         private var processController: SessionController? = null
+        private val freeTurnTickets = FreeTurnProfileTickets(SystemClock::elapsedRealtime)
 
         @Synchronized
         private fun controller(context: Context): SessionController =
@@ -40,12 +51,25 @@ class AppVpnService : VpnService() {
             ).also { processController = it }
 
         fun start(context: Context, profile: ServerProfile) {
+            val ticket = if (profile.engine == Engine.FREETURN) freeTurnTickets.issue(profile) else null
             val intent = Intent(context, AppVpnService::class.java).apply {
-                putExtra(EXTRA_ENGINE, profile.engine.name)
-                putExtra(EXTRA_LINK, profile.rawLink)
-                putExtra(EXTRA_LABEL, profile.label)
+                if (ticket == null) {
+                    putExtra(EXTRA_ENGINE, profile.engine.name)
+                    putExtra(EXTRA_LINK, profile.rawLink)
+                    putExtra(EXTRA_LABEL, profile.label)
+                } else {
+                    putExtra(EXTRA_FREETURN_TICKET, ticket)
+                }
             }
-            context.startForegroundService(intent)
+            if (ticket != null) {
+                Handler(Looper.getMainLooper()).postDelayed({ freeTurnTickets.discard(ticket) }, FreeTurnProfileTickets.TTL_MILLIS)
+            }
+            try {
+                context.startForegroundService(intent)
+            } catch (e: Exception) {
+                ticket?.let(freeTurnTickets::discard)
+                throw e
+            }
         }
 
         fun stop(context: Context) {
@@ -58,9 +82,11 @@ class AppVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var binding: VpnServiceBinding
+    private var lastCommandWasFreeTurn = false
 
     override fun onCreate() {
         super.onCreate()
+        AndroidFreeTurn.attach(this)
         createNotificationChannel()
         binding = VpnServiceBinding(controller(applicationContext), scope, object : VpnServiceBinding.Actions {
             override fun startForeground() {
@@ -76,6 +102,7 @@ class AppVpnService : VpnService() {
                     SessionPhase.ERROR -> "Ошибка подключения"
                 }
                 val error = state.error
+                if (lastCommandWasFreeTurn) AndroidFreeTurn.userError.value = error
                 if (error != null) Log.w(TAG, error)
                 updateNotification(if (error != null) "$message. $error" else message)
             }
@@ -92,6 +119,11 @@ class AppVpnService : VpnService() {
                 if (startId == 0) stopSelf() else stopSelfResult(startId)
             }
         })
+        scope.launch {
+            AndroidFreeTurn.captcha.state.combine(AndroidFreeTurn.activityVisible) { request, visible ->
+                request.forNotification(visible, getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true)
+            }.collect(::showCaptchaNotification)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,11 +133,21 @@ class AppVpnService : VpnService() {
         }
 
         val accepted = binding.start(startId) {
-            vpnProfile(
-                intent?.getStringExtra(EXTRA_ENGINE),
-                intent?.getStringExtra(EXTRA_LINK),
-                intent?.getStringExtra(EXTRA_LABEL)
-            )
+            val ticket = intent?.getStringExtra(EXTRA_FREETURN_TICKET)
+            if (ticket != null) {
+                lastCommandWasFreeTurn = true
+                freeTurnTickets.take(ticket).also { profile ->
+                    AndroidFreeTurn.userError.value = if (profile == null) "Запрос FreeTurn устарел." else null
+                }
+            } else {
+                lastCommandWasFreeTurn = false
+                AndroidFreeTurn.userError.value = null
+                vpnProfile(
+                    intent?.getStringExtra(EXTRA_ENGINE),
+                    intent?.getStringExtra(EXTRA_LINK),
+                    intent?.getStringExtra(EXTRA_LABEL)
+                )?.takeUnless { it.engine == Engine.FREETURN }
+            }
         }
         return if (accepted) START_STICKY else START_NOT_STICKY
     }
@@ -117,6 +159,8 @@ class AppVpnService : VpnService() {
     override fun onDestroy() {
         if (::binding.isInitialized) binding.destroy()
         scope.cancel()
+        AndroidFreeTurn.detach(this)
+        showCaptchaNotification(null)
         super.onDestroy()
     }
 
@@ -126,6 +170,9 @@ class AppVpnService : VpnService() {
                 CHANNEL_ID, "OneTap VPN", NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+                NotificationChannel(CAPTCHA_CHANNEL, "Проверка FreeTurn", NotificationManager.IMPORTANCE_DEFAULT)
+            )
         }
     }
 
@@ -146,5 +193,33 @@ class AppVpnService : VpnService() {
     private fun updateNotification(text: String) {
         val manager = getSystemService(NotificationManager::class.java)
         manager?.notify(NOTIFICATION_ID, buildNotification(text))
+    }
+
+    private fun showCaptchaNotification(request: FreeTurnCaptcha.Request?) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        if (request == null || !manager.areNotificationsEnabled()) {
+            manager.cancel(CAPTCHA_NOTIFICATION)
+            return
+        }
+        val open = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_CAPTCHA
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_CAPTCHA_ID, request.id)
+        }
+        val pending = PendingIntent.getActivity(this, CAPTCHA_NOTIFICATION, open,
+            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification = NotificationCompat.Builder(this, CAPTCHA_CHANNEL)
+            .setContentTitle("Требуется проверка FreeTurn")
+            .setContentText("Откройте OneTap VPN, чтобы продолжить подключение.")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
+        try {
+            manager.notify(CAPTCHA_NOTIFICATION, notification)
+        } catch (_: SecurityException) {
+            // The current request remains accessible in the activity.
+        }
     }
 }

@@ -1,0 +1,197 @@
+package com.onetapvpn.engine
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.net.VpnService
+import android.os.Build
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
+import com.onetapvpn.BuildConfig
+import com.freeturn.core.mobile.Mobile
+import com.onetapvpn.parser.FreeTurnImport
+import com.onetapvpn.parser.FreeTurnLinkParser
+import java.lang.ref.WeakReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+
+internal object AndroidFreeTurn {
+    val captcha = FreeTurnCaptcha()
+    val activityVisible = MutableStateFlow(false)
+    val userError = MutableStateFlow<String?>(null)
+
+    @Volatile private var currentHost: WeakReference<AppVpnService>? = null
+
+    fun attach(service: AppVpnService) {
+        currentHost = WeakReference(service)
+    }
+
+    fun detach(service: AppVpnService) {
+        if (currentHost?.get() === service) currentHost = null
+    }
+
+    fun prepare(context: Context, link: String): PreparedVpnSession {
+        val parsed = when (val result = FreeTurnLinkParser.parse(link)) {
+            is FreeTurnImport.Valid -> result.profile
+            is FreeTurnImport.Invalid -> throw SessionFailure(result.error.message)
+        }
+        val abis = if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
+        freeTurnUnavailable(parsed.mode, abis.firstOrNull(), BuildConfig.DEBUG)?.let(::fail)
+        val host = currentHost?.takeIf { it.get() != null } ?: fail(FreeTurnError.TUN)
+        if (VpnService.prepare(context) != null) fail(FreeTurnError.PERMISSION)
+
+        val settings = try {
+            Mobile.setLogBuffer(false)
+            if (Mobile.validateConfig(parsed.coreConfig).isNotEmpty()) fail(FreeTurnError.CONFIG)
+            val params = Mobile.parseTunnelConfig(parsed.wireGuard, parsed.mtu.toLong())
+            TunSettings(params.addresses, params.allowedIPs, params.getDNS(), params.getMTU().toInt())
+        } catch (_: Exception) {
+            fail(FreeTurnError.CONFIG)
+        } catch (_: LinkageError) {
+            fail(FreeTurnError.ABI)
+        }
+        return FreeTurnEngine(parsed.mode, { events ->
+            AndroidFreeTurnRun(context, host, settings, parsed.coreConfig, events)
+        }, captcha, SystemClock::elapsedRealtime)
+    }
+
+    private fun fail(code: FreeTurnError): Nothing = throw FreeTurnFailure(code)
+}
+
+private class TunSettings(val addresses: String, val routes: String, val dns: String, val mtu: Int) {
+    fun establish(host: AppVpnService): ParcelFileDescriptor {
+        if (VpnService.prepare(host) != null) throw FreeTurnFailure(FreeTurnError.PERMISSION)
+        try {
+            val builder = host.Builder().setSession("OneTap VPN · FreeTurn").setMtu(mtu)
+            prefixes(addresses, builder::addAddress)
+            prefixes(routes, builder::addRoute)
+            dns.split(',').filter(String::isNotEmpty).forEach(builder::addDnsServer)
+            return builder.establish() ?: throw FreeTurnFailure(FreeTurnError.TUN)
+        } catch (e: Exception) {
+            if (VpnService.prepare(host) != null) throw FreeTurnFailure(FreeTurnError.PERMISSION)
+            throw FreeTurnFailure(FreeTurnError.TUN)
+        }
+    }
+
+    private fun prefixes(csv: String, add: (String, Int) -> VpnService.Builder) {
+        for (entry in csv.split(',')) {
+            if (entry.isEmpty()) continue
+            add(entry.substringBefore('/'), entry.substringAfter('/').toInt())
+        }
+    }
+}
+
+private class AndroidFreeTurnRun(
+    private val context: Context,
+    private val host: WeakReference<AppVpnService>,
+    private val settings: TunSettings,
+    private val config: String,
+    private val onSignal: (FreeTurnSignal) -> Unit
+) : FreeTurnRun, ServiceConnection {
+    private val ready = CompletableDeferred<IBinder>()
+    private val released = CompletableDeferred<Boolean>()
+    private val guard = Any()
+    private var bound = false
+    private var worker: IBinder? = null
+    private var closing = false
+    private var startSent = false
+    private val death = IBinder.DeathRecipient { workerDied() }
+
+    private val callbacks = object : IFreeTurnHost.Stub() {
+        override fun protect(socket: ParcelFileDescriptor): Boolean = socket.use { fd ->
+            synchronized(guard) { !closing && host.get()?.protect(fd.fd) == true }
+        }
+
+        override fun status(transportReady: Boolean, handshake: Boolean) =
+            signal(FreeTurnSignal.Status(transportReady, handshake))
+
+        override fun failed(code: Int) = signal(FreeTurnSignal.Failed(FreeTurnError.entries.getOrElse(code) { FreeTurnError.START }))
+
+        override fun captcha(url: String, manual: Boolean) = signal(FreeTurnSignal.Captcha(url, manual))
+    }
+
+    override suspend fun start() {
+        synchronized(guard) {
+            if (closing) return
+            val intent = Intent(context, FreeTurnWorkerService::class.java)
+            bound = context.bindService(intent, this, Context.BIND_AUTO_CREATE)
+            if (!bound) throw FreeTurnFailure(FreeTurnError.START)
+        }
+        val binder = ready.await()
+        synchronized(guard) {
+            if (closing) return
+            val service = host.get() ?: throw FreeTurnFailure(FreeTurnError.PERMISSION)
+            handoffFreeTurnTun({ settings.establish(service) }) { tun ->
+                startSent = true
+                IFreeTurnWorker.Stub.asInterface(binder).start(config, tun, callbacks)
+            }
+        }
+    }
+
+    override fun requestStop() {
+        synchronized(guard) {
+            if (closing) return
+            closing = true
+            if (!startSent) {
+                // No JNI start was sent. A racing binding cannot start after closing is set.
+                unbind()
+                released.complete(true)
+                return
+            }
+            val binder = worker ?: return
+            runCatching { IFreeTurnWorker.Stub.asInterface(binder).stop() }
+            if (!binder.isBinderAlive) workerDied()
+        }
+    }
+
+    override suspend fun awaitRelease(): Boolean = released.await()
+
+    override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        synchronized(guard) {
+            if (closing || worker != null) return
+            worker = binder
+            try {
+                binder.linkToDeath(death, 0)
+                ready.complete(binder)
+            } catch (_: Exception) {
+                ready.completeExceptionally(FreeTurnFailure(FreeTurnError.START))
+            }
+        }
+    }
+
+    override fun onServiceDisconnected(name: ComponentName) = bindingUnavailable()
+    override fun onBindingDied(name: ComponentName) = bindingUnavailable()
+    override fun onNullBinding(name: ComponentName) = bindingUnavailable()
+
+    private fun signal(signal: FreeTurnSignal) {
+        synchronized(guard) { if (!closing) onSignal(signal) }
+    }
+
+    private fun bindingUnavailable() {
+        synchronized(guard) {
+            ready.completeExceptionally(FreeTurnFailure(FreeTurnError.START))
+            if (worker?.isBinderAlive == false) workerDied()
+            else if (startSent && !closing) onSignal(FreeTurnSignal.Failed(FreeTurnError.NETWORK))
+        }
+    }
+
+    private fun workerDied() {
+        synchronized(guard) {
+            if (!closing) onSignal(FreeTurnSignal.Failed(FreeTurnError.NETWORK))
+            ready.completeExceptionally(FreeTurnFailure(FreeTurnError.START))
+            closing = true
+            unbind()
+            released.complete(true)
+        }
+    }
+
+    private fun unbind() {
+        if (!bound) return
+        bound = false
+        worker?.let { runCatching { it.unlinkToDeath(death, 0) } }
+        runCatching { context.unbindService(this) }
+    }
+}

@@ -19,15 +19,34 @@ import java.util.UUID
  */
 object LinkParser {
 
-    fun parse(content: String): List<ServerProfile> {
-        return content
-            .split(",", "\n", "\r\n")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .mapNotNull { detect(it) }
+    internal data class ImportReport(val profiles: List<ServerProfile>, val freeTurnErrors: List<FreeTurnImportError>)
+
+    fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles
+
+    internal fun parseWithReport(content: String): ImportReport {
+        val profiles = mutableListOf<ServerProfile>()
+        val errors = mutableListOf<FreeTurnImportError>()
+        for (fragment in content.splitToSequence(',', '\n')) {
+            val link = fragment.trim().removePrefix("\uFEFF")
+            if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
+                when (val result = FreeTurnLinkParser.parse(link)) {
+                    is FreeTurnImport.Valid -> profiles.add(ServerProfile(Engine.FREETURN, link, result.profile.mode.label))
+                    is FreeTurnImport.Invalid -> errors.add(result.error)
+                }
+            } else if (FreeTurnLinkParser.isBareCall(link)) {
+                errors.add(FreeTurnImportError.MISSING)
+            } else {
+                detect(link)?.let(profiles::add)
+            }
+        }
+        return ImportReport(profiles, errors)
     }
 
     fun detect(link: String): ServerProfile? {
+        if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
+            val parsed = FreeTurnLinkParser.parse(link) as? FreeTurnImport.Valid ?: return null
+            return ServerProfile(Engine.FREETURN, link, parsed.profile.mode.label)
+        }
         val lower = link.lowercase()
 
         val engine = when {
@@ -50,10 +69,6 @@ object LinkParser {
             lower.startsWith("amnezia://") -> Engine.AMNEZIA_WG
             looksLikeWireguardConfig(link) -> Engine.AMNEZIA_WG
 
-            // FreeTurn
-            lower.startsWith("freeturn://") -> Engine.FREETURN
-            looksLikeFreeTurnLink(lower) -> Engine.FREETURN
-
             else -> null
         } ?: return null
 
@@ -67,12 +82,6 @@ object LinkParser {
     private fun looksLikeWireguardConfig(link: String): Boolean {
         return link.contains("[Interface]", ignoreCase = true) &&
             link.contains("[Peer]", ignoreCase = true)
-    }
-
-    private fun looksLikeFreeTurnLink(lowerLink: String): Boolean {
-        return lowerLink.contains("vk.com/call") ||
-            lowerLink.contains("vk.me/call") ||
-            lowerLink.contains("vk://call")
     }
 
     private fun extractLabel(link: String, engine: Engine): String {

@@ -1,62 +1,150 @@
 package com.onetapvpn.engine
 
-import android.content.Context
-import android.util.Log
-import com.onetapvpn.model.ServerProfile
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
+import com.onetapvpn.parser.FreeTurnMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * FreeTurn пока частично реализован: сам транспорт FreeTurn — это Go CLI-
- * бинарник (см. анализ libfreeturn-*.so — это исполняемый файл, а не
- * shared-библиотека), который поднимает локальный порт, поверх которого
- * должен работать обычный WireGuard (тот же движок, что и AmneziaWgEngine).
- *
- * ВНИМАНИЕ: полная связка "поднять freeturn-процесс -> прописать его как
- * Endpoint в WireGuard-конфиге -> поднять WireGuard поверх него" пока не
- * собрана в единый пайплайн — этот класс запускает только сам транспорт.
- * Обвязку с WireGuard нужно дописать по аналогии с AmneziaWgEngine.
- */
-class FreeTurnEngine(private val context: Context) : VpnEngine {
+internal enum class FreeTurnError(message: String) {
+    ABI("FreeTurn доступен только на ARM Android."),
+    RELAY_UNVERIFIED("Relay недоступен. Локальный канал капчи ядра требует проверки."),
+    RELEASE_UNVERIFIED("FreeTurn пока доступен только в тестовой сборке."),
+    PERMISSION("VPN-разрешение FreeTurn отсутствует или отозвано."),
+    CONFIG("Ядро FreeTurn отклонило конфигурацию."),
+    TUN("Не удалось создать VPN-интерфейс FreeTurn."),
+    PROTECT("Не удалось защитить сокет FreeTurn."),
+    START("Не удалось запустить ядро FreeTurn."),
+    TIMEOUT("FreeTurn не подтвердил подключение в срок."),
+    NETWORK("Соединение FreeTurn потеряно."),
+    CAPTCHA("Получен недопустимый запрос ручной проверки FreeTurn."),
+    CAPTCHA_TIMEOUT("Время ручной проверки FreeTurn истекло."),
+    CAPTCHA_CANCELLED("Ручная проверка FreeTurn отменена.");
 
-    companion object {
-        private const val TAG = "FreeTurnEngine"
-        private const val BINARY_ASSET_NAME = "freeturn_client"
-        private const val LOCAL_LISTEN = "127.0.0.1:9000"
+    val userMessage = message
+}
+
+internal class FreeTurnFailure(val code: FreeTurnError) : SessionFailure(code.userMessage)
+
+internal fun freeTurnUnavailable(mode: FreeTurnMode, abi: String?, debug: Boolean): FreeTurnError? = when {
+    abi != "arm64-v8a" && abi != "armeabi-v7a" -> FreeTurnError.ABI
+    mode == FreeTurnMode.RELAY -> FreeTurnError.RELAY_UNVERIFIED
+    !debug -> FreeTurnError.RELEASE_UNVERIFIED
+    else -> null
+}
+
+internal sealed interface FreeTurnSignal {
+    data class Status(val transportReady: Boolean, val handshake: Boolean) : FreeTurnSignal
+    data class Failed(val code: FreeTurnError) : FreeTurnSignal
+    class Captcha(val url: String, val manual: Boolean) : FreeTurnSignal
+}
+
+internal interface FreeTurnRun {
+    suspend fun start()
+    fun requestStop()
+    suspend fun awaitRelease(): Boolean
+}
+
+internal inline fun <T : AutoCloseable> handoffFreeTurnTun(open: () -> T?, send: (T) -> Unit) {
+    val descriptor = open() ?: throw FreeTurnFailure(FreeTurnError.TUN)
+    descriptor.use(send)
+}
+
+internal class FreeTurnEngine(
+    private val mode: FreeTurnMode,
+    private val open: ((FreeTurnSignal) -> Unit) -> FreeTurnRun,
+    private val captcha: FreeTurnCaptcha,
+    private val clockMillis: () -> Long,
+    private val connectTimeoutMillis: Long = 30_000,
+    private val captchaTimeoutMillis: Long = 180_000,
+    private val releaseTimeoutMillis: Long = 10_000
+) : PreparedVpnSession {
+    private val lock = Mutex()
+    private val signals = Channel<FreeTurnSignal>(Channel.UNLIMITED)
+    private var run: FreeTurnRun? = null
+    private var stopping = false
+
+    override suspend fun connect(id: Long, onEvent: (Long, EngineEvent) -> Unit) {
+        val active = lock.withLock {
+            if (stopping) throw CancellationException()
+            check(run == null)
+            open { signals.trySend(it) }.also { run = it }
+        }
+        try {
+            val startAt = clockMillis()
+            withTimeoutOrNull(connectTimeoutMillis) { active.start() }
+                ?: throw FreeTurnFailure(FreeTurnError.TIMEOUT)
+            awaitConnection(id, startAt, onEvent)
+        } finally {
+            captcha.close(id)
+        }
     }
 
-    private var process: Process? = null
-
-    override suspend fun connect(profile: ServerProfile) = withContext(Dispatchers.IO) {
-        // Ожидаемый формат rawLink для freeturn — см. LinkParser: либо
-        // freeturn://-ссылка, либо прямая ссылка на VK-звонок.
-        // TODO: распарсить profile.rawLink на составляющие (peer/link/dns) —
-        // сейчас это заглушка структуры вызова, реальный парсинг вручную.
-        throw NotImplementedError(
-            "FreeTurnEngine: транспорт запускается (см. installBinaryIfNeeded), " +
-                "но связка с WireGuard поверх него ещё не дописана. " +
-                "Нужно: 1) распарсить rawLink на peer/vk-link/dns, " +
-                "2) запустить бинарник, 3) поднять WireGuard с Endpoint=$LOCAL_LISTEN " +
-                "через тот же GoBackend, что использует AmneziaWgEngine."
-        )
-    }
-
-    override suspend fun disconnect() = withContext(Dispatchers.IO) {
-        process?.destroy()
-        process = null
-    }
-
-    override fun isConnected(): Boolean = process?.isAlive == true
-
-    private fun installBinaryIfNeeded(): File {
-        val outFile = File(context.filesDir, BINARY_ASSET_NAME)
-        if (!outFile.exists()) {
-            context.assets.open(BINARY_ASSET_NAME).use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
+    private suspend fun awaitConnection(id: Long, startAt: Long, onEvent: (Long, EngineEvent) -> Unit) {
+        var remainingStart = connectTimeoutMillis - (clockMillis() - startAt)
+        var deadline = clockMillis() + remainingStart
+        var captchaDeadline: Long? = null
+        var waitingCaptcha = false
+        var connected = false
+        while (true) {
+            val timeout = when {
+                waitingCaptcha -> checkNotNull(captchaDeadline) - clockMillis()
+                connected -> Long.MAX_VALUE
+                else -> deadline - clockMillis()
+            }
+            val signal = if (timeout > 0) withTimeoutOrNull(timeout) { signals.receive() } else null
+            when (signal) {
+                null -> throw FreeTurnFailure(if (waitingCaptcha) FreeTurnError.CAPTCHA_TIMEOUT else FreeTurnError.TIMEOUT)
+                is FreeTurnSignal.Failed -> throw FreeTurnFailure(signal.code)
+                is FreeTurnSignal.Status -> if (!waitingCaptcha) {
+                    if (!connected && signal.transportReady && signal.handshake) {
+                        connected = true
+                        onEvent(id, EngineEvent.CONNECTED)
+                    } else if (connected && !signal.transportReady) {
+                        throw FreeTurnFailure(FreeTurnError.NETWORK)
+                    }
+                    Unit
+                }
+                is FreeTurnSignal.Captcha -> {
+                    val now = clockMillis()
+                    if (signal.url.isEmpty()) {
+                        if (waitingCaptcha) {
+                            waitingCaptcha = false
+                            captcha.close(id)
+                            deadline = now + remainingStart
+                        }
+                        continue
+                    }
+                    if (mode != FreeTurnMode.RELAY || !signal.manual || !FreeTurnCaptchaUrl.isLocal(signal.url)) {
+                        throw FreeTurnFailure(FreeTurnError.CAPTCHA)
+                    }
+                    if (captchaDeadline == null) captchaDeadline = now + captchaTimeoutMillis
+                    if (captchaDeadline <= now) throw FreeTurnFailure(FreeTurnError.CAPTCHA_TIMEOUT)
+                    if (!waitingCaptcha && !connected) remainingStart = (deadline - now).coerceAtLeast(0)
+                    waitingCaptcha = true
+                    captcha.show(id, signal.url, captchaDeadline) {
+                        signals.trySend(FreeTurnSignal.Failed(FreeTurnError.CAPTCHA_CANCELLED))
+                    }
+                }
             }
         }
-        if (!outFile.canExecute()) outFile.setExecutable(true, true)
-        return outFile
+    }
+
+    override suspend fun disconnect(id: Long): StopResult {
+        val active = lock.withLock {
+            if (!stopping) {
+                stopping = true
+                captcha.close(id)
+                signals.cancel()
+                run?.requestStop()
+            }
+            run
+        } ?: return StopResult.RELEASED
+        return when (withTimeoutOrNull(releaseTimeoutMillis) { active.awaitRelease() }) {
+            true -> StopResult.RELEASED
+            false -> StopResult.FAILED
+            null -> StopResult.TIMED_OUT
+        }
     }
 }
