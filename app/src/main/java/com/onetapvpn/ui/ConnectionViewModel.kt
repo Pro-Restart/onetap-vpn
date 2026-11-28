@@ -1,40 +1,51 @@
 package com.onetapvpn.ui
 
+import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
+import com.onetapvpn.profiles.AndroidProfileCatalogStore
+import com.onetapvpn.profiles.CatalogProfile
+import com.onetapvpn.profiles.CatalogResult
+import com.onetapvpn.profiles.ProfileCatalog
+import com.onetapvpn.profiles.ProfileCatalogStore
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 
-internal class ConnectionViewModel : ViewModel() {
-    val screen = ConnectionScreenState(viewModelScope)
+internal class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
+    val screen = ProcessProfileCatalog.get(application)
+    val vpnPermission = PendingVpnPermission()
 }
 
-internal class ConnectionScreenState(
-    private val scope: CoroutineScope,
-    private val io: CoroutineDispatcher = Dispatchers.IO
-) {
-    var profiles by mutableStateOf<List<ServerProfile>>(emptyList())
-        private set
-    var selected by mutableStateOf<ServerProfile?>(null)
-    var message by mutableStateOf("Загрузите файл со ссылками")
+private object ProcessProfileCatalog {
+    private var state: ConnectionScreenState? = null
+
+    @Synchronized
+    fun get(application: Application): ConnectionScreenState = state ?: ConnectionScreenState(
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+        AndroidProfileCatalogStore(application)
+    ).also { state = it }
+}
+
+internal class PendingVpnPermission {
     private var pending: ServerProfile? = null
     val awaitingPermission get() = pending != null
-    private var importing: Job? = null
 
     fun beginPermission(profile: ServerProfile): Boolean {
         if (pending != null) return false
@@ -43,29 +54,106 @@ internal class ConnectionScreenState(
     }
 
     fun consumePermission(): ServerProfile? = pending.also { pending = null }
+}
 
-    fun replaceSelected(previous: ServerProfile, completed: ServerProfile): Boolean {
-        if (selected !== previous) return false
-        profiles = profiles.map { if (it === previous) completed else it }
-        selected = completed
+internal class ConnectionScreenState(
+    private val scope: CoroutineScope,
+    private val store: ProfileCatalogStore,
+    private val io: CoroutineDispatcher = Dispatchers.IO
+) {
+    private var catalog by mutableStateOf(ProfileCatalog())
+    val profiles get() = catalog.entries
+    val selected get() = catalog.selected
+    var loadingCatalog by mutableStateOf(true)
+        private set
+    private var clearingCatalog by mutableStateOf(false)
+    val canChangeCatalog get() = !loadingCatalog && !clearingCatalog
+    val canClearCatalog get() = canChangeCatalog && (profiles.isNotEmpty() || storageMessage != null)
+    var storageMessage by mutableStateOf<String?>(null)
+        private set
+    var message by mutableStateOf("Загрузите файл со ссылками")
+    private var importing: Job? = null
+    private var importGeneration = 0L
+    private val storageOperations = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+
+    init {
+        scope.launch {
+            try {
+                when (val result = withContext(io) { store.load() }) {
+                    is CatalogResult.Success -> result.value?.let { catalog = it }
+                    is CatalogResult.Failure -> storageMessage = "Не удалось загрузить сохранённые профили"
+                }
+                if (profiles.isNotEmpty()) message = "Выберите профиль"
+                loadingCatalog = false
+                for (operation in storageOperations) operation()
+            } finally {
+                storageOperations.cancel()
+            }
+        }
+    }
+
+    fun select(id: UUID) {
+        if (!canChangeCatalog || catalog.selectedId == id) return
+        val updated = catalog.select(id)
+        if (updated !== catalog) save(updated)
+    }
+
+    fun replaceSelected(previous: CatalogProfile, completed: ServerProfile): Boolean {
+        if (!canChangeCatalog || selected != previous) return false
+        save(catalog.updateSelected(previous, completed))
         return true
     }
 
-    fun import(open: () -> InputStream?) {
+    fun clearCatalog() {
+        if (!canClearCatalog) return
+        clearingCatalog = true
+        importGeneration++
         importing?.cancel()
+        storageOperations.trySend {
+            when (withContext(io) { store.clear() }) {
+                is CatalogResult.Success -> {
+                    catalog = ProfileCatalog()
+                    message = "Сохранённые профили очищены"
+                    storageMessage = null
+                }
+                is CatalogResult.Failure -> storageMessage = "Не удалось очистить профили. Повторите попытку"
+            }
+            clearingCatalog = false
+        }
+    }
+
+    private fun save(updated: ProfileCatalog) {
+        catalog = updated
+        storageOperations.trySend {
+            storageMessage = when (withContext(io) { store.save(updated) }) {
+                is CatalogResult.Success -> null
+                is CatalogResult.Failure -> "Изменения не сохранены для следующего запуска"
+            }
+        }
+    }
+
+    fun import(open: () -> InputStream?) {
+        // A file-picker result may arrive while a new process is restoring the catalog.
+        if (loadingCatalog) {
+            storageOperations.trySend { import(open) }
+            return
+        }
+        if (!canChangeCatalog) return
+        importing?.cancel()
+        val generation = ++importGeneration
         importing = scope.launch {
             try {
-                val report = withContext(io) {
+                val (report, imported) = withContext(io) {
                     val stream = open() ?: throw IOException()
                     val content = readProfileText(stream)
                     ensureActive()
-                    LinkParser.parseWithReport(content)
+                    val parsed = LinkParser.parseWithReport(content)
+                    val importedCatalog = parsed.profiles.takeIf { it.isNotEmpty() }?.let { ProfileCatalog.imported(it) }
+                    parsed to importedCatalog
                 }
                 ensureActive()
-                if (report.profiles.isNotEmpty()) {
-                    profiles = report.profiles
-                    selected = report.profiles.first()
-                }
+                if (generation != importGeneration) return@launch
+                if (imported != null) save(imported)
                 val count = if (report.profiles.isEmpty()) "Ни одна ссылка не распознана"
                     else "Распознано профилей: ${report.profiles.size}"
                 val errors = report.freeTurnErrors.groupingBy { it }.eachCount().entries

@@ -31,15 +31,19 @@ import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.profiles.CatalogProfile
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
 
-    private val screen by lazy { ViewModelProvider(this)[ConnectionViewModel::class.java].screen }
+    private val model by lazy { ViewModelProvider(this)[ConnectionViewModel::class.java] }
+    private val screen get() = model.screen
+    private val pendingVpn get() = model.vpnPermission
     private val session by lazy { AppVpnService.states(applicationContext) }
 
     private var resumed by mutableStateOf(false)
     private var blockedCaptcha by mutableStateOf<Long?>(null)
-    private class RelayDraftSelection(val profile: ServerProfile, val draft: FreeTurnImport.RelayDraft)
+    private class RelayDraftSelection(val entry: CatalogProfile, val draft: FreeTurnImport.RelayDraft)
     private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
     private val filePicker = registerForActivityResult(
@@ -49,13 +53,13 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        screen.consumePermission()?.let(::prepareVpn)
+        pendingVpn.consumePermission()?.let(::prepareVpn)
     }
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val profile = screen.consumePermission() ?: return@registerForActivityResult
+        val profile = pendingVpn.consumePermission() ?: return@registerForActivityResult
         if (result.resultCode == RESULT_OK) startVpn(profile)
         else screen.message = "Разрешение на VPN не получено"
     }
@@ -74,14 +78,24 @@ class MainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MainScreen(
                         profiles = screen.profiles,
-                        selectedProfile = screen.selected,
+                        selectedId = screen.selected?.id,
+                        selectedProfile = screen.selected?.profile,
                         statusMessage = screen.message,
+                        storageMessage = screen.storageMessage,
+                        loadingCatalog = screen.loadingCatalog,
+                        canChangeCatalog = screen.canChangeCatalog,
                         vpnStatus = current.displayText(),
                         onDisconnect = current.attemptId?.takeIf { current.canDisconnect }?.let { id ->
                             { AppVpnService.stop(this, id) }
                         },
                         onPickFile = { filePicker.launch("text/plain") },
-                        onSelectProfile = { screen.selected = it },
+                        onSelectProfile = screen::select,
+                        onClearCatalog = if (screen.canClearCatalog) {
+                            {
+                                relayDraft = null
+                                screen.clearCatalog()
+                            }
+                        } else null,
                         onConnectClick = { requestConnect() },
                         onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
                             { blockedCaptcha = null }
@@ -93,9 +107,8 @@ class MainActivity : ComponentActivity() {
                     relayDraft?.takeIf { captcha == null }?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null
-                            val previous = edit.profile
-                            val completed = previous.copy(rawLink = ready.link, label = ready.profile.mode.label)
-                            if (screen.replaceSelected(previous, completed)) requestNotifications(completed)
+                            val completed = edit.entry.profile.copy(rawLink = ready.link, label = ready.profile.mode.label)
+                            if (screen.replaceSelected(edit.entry, completed)) requestNotifications(completed)
                         }
                     }
                 }
@@ -133,16 +146,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestConnect() {
-        if (screen.awaitingPermission) return
-        val profile = screen.selected ?: run {
+        if (pendingVpn.awaitingPermission || !screen.canChangeCatalog) return
+        val entry = screen.selected ?: run {
             Toast.makeText(this, "Выберите профиль", Toast.LENGTH_SHORT).show()
             return
         }
+        val profile = entry.profile
 
         if (profile.engine == Engine.FREETURN) {
             when (val imported = FreeTurnLinkParser.parse(profile.rawLink)) {
                 is FreeTurnImport.RelayDraft -> {
-                    relayDraft = RelayDraftSelection(profile, imported)
+                    relayDraft = RelayDraftSelection(entry, imported)
                     return
                 }
                 is FreeTurnImport.Invalid -> {
@@ -159,7 +173,7 @@ class MainActivity : ComponentActivity() {
         val granted = Build.VERSION.SDK_INT < 33 ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         if (shouldRequestNotificationPermission(Build.VERSION.SDK_INT, granted)) {
-            if (screen.beginPermission(profile)) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (pendingVpn.beginPermission(profile)) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             prepareVpn(profile)
         }
@@ -171,7 +185,7 @@ class MainActivity : ComponentActivity() {
         // можно стартовать сразу.
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
-            if (screen.beginPermission(profile)) vpnPermissionLauncher.launch(prepareIntent)
+            if (pendingVpn.beginPermission(profile)) vpnPermissionLauncher.launch(prepareIntent)
         } else {
             startVpn(profile)
         }
@@ -187,12 +201,17 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun MainScreen(
-    profiles: List<ServerProfile>,
+private fun MainScreen(
+    profiles: List<CatalogProfile>,
+    selectedId: UUID?,
     selectedProfile: ServerProfile?,
     statusMessage: String,
+    storageMessage: String?,
+    loadingCatalog: Boolean,
+    canChangeCatalog: Boolean,
     onPickFile: () -> Unit,
-    onSelectProfile: (ServerProfile) -> Unit,
+    onSelectProfile: (UUID) -> Unit,
+    onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
     onOpenCaptcha: (() -> Unit)? = null,
     vpnStatus: String? = null,
@@ -205,8 +224,11 @@ fun MainScreen(
         Text("OneTap VPN", fontSize = 26.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(bottom = 16.dp))
 
-        OutlinedButton(onClick = onPickFile, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = onPickFile, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
             Text("Загрузить файл со ссылками (.txt)")
+        }
+        if (onClearCatalog != null) {
+            TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -215,11 +237,12 @@ fun MainScreen(
             Text("Выберите сервер:", fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.align(Alignment.Start))
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                items(profiles) { profile ->
+                items(profiles, key = { it.id.toString() }) { entry ->
                     ProfileRow(
-                        profile = profile,
-                        isSelected = profile == selectedProfile,
-                        onClick = { onSelectProfile(profile) }
+                        profile = entry.profile,
+                        isSelected = entry.id == selectedId,
+                        enabled = canChangeCatalog,
+                        onClick = { onSelectProfile(entry.id) }
                     )
                 }
             }
@@ -228,7 +251,9 @@ fun MainScreen(
         }
 
         vpnStatus?.let { Text(it) }
-        Text(statusMessage, modifier = Modifier.padding(vertical = 12.dp))
+        val catalogMessage = if (loadingCatalog) "Загрузка сохранённых профилей…" else statusMessage
+        Text(catalogMessage, modifier = Modifier.padding(vertical = 12.dp))
+        storageMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
         if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
 
@@ -236,7 +261,7 @@ fun MainScreen(
 
         Button(
             onClick = onConnectClick,
-            enabled = selectedProfile != null,
+            enabled = selectedProfile != null && canChangeCatalog,
             modifier = Modifier.fillMaxWidth().height(64.dp)
         ) {
             Text(
@@ -248,9 +273,9 @@ fun MainScreen(
 }
 
 @Composable
-fun ProfileRow(profile: ServerProfile, isSelected: Boolean, onClick: () -> Unit) {
+private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val bg = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-    Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), onClick = onClick) {
+    Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), enabled = enabled, onClick = onClick) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(profile.label, fontWeight = FontWeight.Medium)
             Text(profile.engine.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

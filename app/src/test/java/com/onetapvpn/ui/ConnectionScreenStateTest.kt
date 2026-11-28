@@ -2,9 +2,14 @@ package com.onetapvpn.ui
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.profiles.CatalogError
+import com.onetapvpn.profiles.CatalogResult
+import com.onetapvpn.profiles.ProfileCatalog
+import com.onetapvpn.profiles.ProfileCatalogStore
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -24,16 +29,15 @@ class ConnectionScreenStateTest {
         assertFalse(shouldRequestNotificationPermission(33, granted = true))
     }
 
-    @Test fun permissionConsumesOriginalOnceAndNewProcessStartsEmpty() = runTest {
-        val state = ConnectionScreenState(backgroundScope)
+    @Test fun permissionConsumesOriginalOnceAndNewViewModelStartsWithoutAPendingRequest() {
+        val pending = PendingVpnPermission()
         val first = ServerProfile(Engine.TRUSTTUNNEL, "tt://synthetic", "First")
         val second = ServerProfile(Engine.TRUSTTUNNEL, "tt://synthetic-other", "Second")
-        assertTrue(state.beginPermission(first))
-        state.selected = second
-        assertFalse(state.beginPermission(second))
-        assertEquals(first, state.consumePermission())
-        assertNull(state.consumePermission())
-        assertNull(ConnectionScreenState(backgroundScope).consumePermission())
+        assertTrue(pending.beginPermission(first))
+        assertFalse(pending.beginPermission(second))
+        assertEquals(first, pending.consumePermission())
+        assertNull(pending.consumePermission())
+        assertNull(PendingVpnPermission().consumePermission())
     }
 
     @Test fun actualBytesEnforceInclusiveLimitAndCloseStreams() = runTest {
@@ -53,17 +57,154 @@ class ConnectionScreenStateTest {
     }
 
     @Test fun laterImportWinsAndOversizePreservesSelection() = runTest {
-        val state = ConnectionScreenState(backgroundScope, StandardTestDispatcher(testScheduler))
+        val store = FakeCatalogStore()
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler))
+        runCurrent()
         var openedOld = false
         state.import { openedOld = true; ByteArrayInputStream("tt://old".toByteArray()) }
         state.import { ByteArrayInputStream("tt://current".toByteArray()) }
         runCurrent()
         assertFalse(openedOld)
-        assertEquals("tt://current", state.selected?.rawLink)
+        assertEquals("tt://current", state.selected?.profile?.rawLink)
         state.import { TrackedStream(MAX_PROFILE_BYTES + 1) }
         runCurrent()
-        assertEquals("tt://current", state.selected?.rawLink)
+        assertEquals("tt://current", state.selected?.profile?.rawLink)
         assertEquals("Размер файла превышает 1 МиБ", state.message)
+        assertEquals(1, store.saves.size)
+        state.import { importText("unknown") }
+        runCurrent()
+        assertEquals("tt://current", state.selected?.profile?.rawLink)
+        assertEquals(1, store.saves.size)
+    }
+
+    @Test fun importSelectionAndEditAreSavedInOrderAndRestoredInANewScreen() = runTest {
+        val store = FakeCatalogStore()
+        val io = StandardTestDispatcher(testScheduler)
+        val state = ConnectionScreenState(backgroundScope, store, io)
+        assertTrue(state.loadingCatalog)
+        runCurrent()
+        assertNull(state.storageMessage)
+
+        val pendingSave = CompletableDeferred<Unit>()
+        store.waitBeforeSaving = pendingSave
+        state.import { importText("tt://synthetic#Same\ntt://synthetic#Same") }
+        runCurrent()
+        val first = state.profiles.first()
+        val last = state.profiles.last()
+        state.select(last.id)
+        val completed = last.profile.copy(rawLink = "tt://synthetic-completed")
+        assertTrue(state.replaceSelected(last, completed))
+        runCurrent()
+        assertEquals(listOf(first.id), store.saves.map { it.selectedId })
+        pendingSave.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(first.id, last.id, last.id), store.saves.map { it.selectedId })
+
+        val reopened = ConnectionScreenState(backgroundScope, store, io)
+        runCurrent()
+        assertEquals(state.profiles, reopened.profiles)
+        assertEquals(last.id, reopened.selected?.id)
+        assertEquals(completed, reopened.selected?.profile)
+    }
+
+    @Test fun filePickerResultDuringStartupIsImportedAfterTheStoredCatalogLoads() = runTest {
+        val old = ProfileCatalog.imported(listOf(ServerProfile(Engine.TRUSTTUNNEL, "tt://old", "Old")))
+        val loadGate = CompletableDeferred<Unit>()
+        val store = FakeCatalogStore(old).apply { waitBeforeLoading = loadGate }
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler))
+        var opened = false
+        state.import {
+            opened = true
+            importText("tt://new")
+        }
+        runCurrent()
+        assertFalse(opened)
+        loadGate.complete(Unit)
+        runCurrent()
+        assertTrue(opened)
+        assertEquals("tt://new", store.snapshot?.selected?.profile?.rawLink)
+    }
+
+    @Test fun loadAndSaveFailuresKeepTheScreenUsableAndDoNotOverwriteTheStoredSnapshot() = runTest {
+        val old = ProfileCatalog.imported(listOf(ServerProfile(Engine.TRUSTTUNNEL, "tt://old", "Old")))
+        val store = FakeCatalogStore(old).apply {
+            loadFailure = true
+            saveFailure = true
+        }
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler))
+        runCurrent()
+        assertTrue(state.canChangeCatalog)
+        assertTrue(state.canClearCatalog)
+        assertEquals("Не удалось загрузить сохранённые профили", state.storageMessage)
+        assertEquals(old, store.snapshot)
+
+        state.import { importText("tt://new#New\ntt://other#Other") }
+        runCurrent()
+        assertEquals("tt://new#New", state.selected?.profile?.rawLink)
+        state.select(state.profiles.last().id)
+        runCurrent()
+        assertEquals("tt://other#Other", state.selected?.profile?.rawLink)
+        assertEquals("Изменения не сохранены для следующего запуска", state.storageMessage)
+        assertEquals(old, store.snapshot)
+    }
+
+    @Test fun resetWaitsForQueuedWritesPreservesSelectionOnFailureAndCanBeRetried() = runTest {
+        val store = FakeCatalogStore()
+        val io = StandardTestDispatcher(testScheduler)
+        val state = ConnectionScreenState(backgroundScope, store, io)
+        runCurrent()
+        state.import { importText("tt://synthetic") }
+        runCurrent()
+        val selected = state.selected
+        val pendingSave = CompletableDeferred<Unit>()
+        store.waitBeforeSaving = pendingSave
+        state.import { importText("tt://another") }
+        runCurrent()
+        val updated = state.selected
+        store.clearFailure = true
+        state.clearCatalog()
+        runCurrent()
+        assertEquals(0, store.clearCalls)
+        assertFalse(state.canChangeCatalog)
+        assertEquals(selected?.id, store.snapshot?.selectedId)
+        pendingSave.complete(Unit)
+        runCurrent()
+        assertEquals(1, store.clearCalls)
+        assertEquals(updated, state.selected)
+        assertEquals(updated?.id, store.snapshot?.selectedId)
+        assertEquals("Не удалось очистить профили. Повторите попытку", state.storageMessage)
+
+        store.clearFailure = false
+        state.clearCatalog()
+        runCurrent()
+        assertNull(state.selected)
+        assertNull(store.snapshot)
+        assertNull(state.storageMessage)
+        val reopened = ConnectionScreenState(backgroundScope, store, io)
+        runCurrent()
+        assertTrue(reopened.profiles.isEmpty())
+    }
+
+    @Test fun resetCanRemoveAnUnreadableSnapshotAndDiscardsAnImportAlreadyReading() = runTest {
+        val store = FakeCatalogStore().apply { loadFailure = true }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = ConnectionScreenState(backgroundScope, store, dispatcher)
+        runCurrent()
+        var opened = false
+        state.import {
+            opened = true
+            state.clearCatalog()
+            importText("tt://late")
+        }
+        runCurrent()
+        assertTrue(opened)
+        assertEquals(1, store.clearCalls)
+        assertTrue(state.profiles.isEmpty())
+        assertTrue(store.saves.isEmpty())
+        assertNull(state.storageMessage)
+        state.import { importText("tt://new") }
+        runCurrent()
+        assertEquals("tt://new", store.snapshot?.selected?.profile?.rawLink)
     }
 
     @Test fun cancellationBetweenChunksClosesStreamWithoutReadingFurther() = runTest {
@@ -86,6 +227,40 @@ class ConnectionScreenStateTest {
         assertTrue(job.isCancelled)
         assertTrue(closed)
         assertEquals(1, reads)
+    }
+
+    private fun importText(content: String) = ByteArrayInputStream(content.toByteArray())
+
+    private class FakeCatalogStore(var snapshot: ProfileCatalog? = null) : ProfileCatalogStore {
+        val saves = mutableListOf<ProfileCatalog>()
+        var loadFailure = false
+        var saveFailure = false
+        var clearFailure = false
+        var clearCalls = 0
+        var waitBeforeLoading: CompletableDeferred<Unit>? = null
+        var waitBeforeSaving: CompletableDeferred<Unit>? = null
+        private val failure = CatalogResult.Failure(CatalogError.STORAGE_UNAVAILABLE)
+
+        override suspend fun load(): CatalogResult<ProfileCatalog?> {
+            waitBeforeLoading?.await()
+            return if (loadFailure) failure else CatalogResult.Success(snapshot)
+        }
+
+        override suspend fun save(catalog: ProfileCatalog): CatalogResult<Unit> {
+            saves.add(catalog)
+            waitBeforeSaving?.await()
+            if (saveFailure) return failure
+            snapshot = catalog
+            return CatalogResult.Success(Unit)
+        }
+
+        override suspend fun clear(): CatalogResult<Unit> {
+            clearCalls++
+            if (clearFailure) return failure
+            snapshot = null
+            loadFailure = false
+            return CatalogResult.Success(Unit)
+        }
     }
 
     private class TrackedStream(size: Int) : ByteArrayInputStream(ByteArray(size) { 65 }) {
