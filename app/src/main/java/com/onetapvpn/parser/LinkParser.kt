@@ -19,16 +19,52 @@ import java.util.UUID
  */
 object LinkParser {
 
-    internal data class ImportReport(val profiles: List<ServerProfile>, val freeTurnErrors: List<FreeTurnImportError>)
+    internal data class ImportReport(
+        val profiles: List<ServerProfile>,
+        val freeTurnErrors: List<FreeTurnImportError>,
+        val unrecognized: Int,
+        val singboxWarnings: Set<SingboxWarning>,
+        val singboxErrors: Set<SingboxLinkError>
+    )
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles
 
-    internal fun parseWithReport(content: String): ImportReport {
+    internal fun parseWithReport(content: String): ImportReport = parseEntries(
+        content.lineSequence().flatMap { line ->
+            val cleaned = line.trim().removePrefix("\uFEFF")
+            if (SingboxLinkParser.recognizes(cleaned)) {
+                cleaned.split(uriSeparator).asSequence()
+            } else {
+                val entries = cleaned.split(uriSeparator)
+                entries.asSequence().flatMap {
+                    if (SingboxLinkParser.recognizes(it.trim())) sequenceOf(it) else it.splitToSequence(',')
+                }
+            }
+        },
+        subscription = false
+    )
+
+    internal fun parseSubscription(lines: Sequence<String>): ImportReport = parseEntries(lines, subscription = true)
+
+    private fun parseEntries(entries: Sequence<String>, subscription: Boolean): ImportReport {
         val profiles = mutableListOf<ServerProfile>()
         val errors = mutableListOf<FreeTurnImportError>()
-        for (fragment in content.splitToSequence(',', '\n')) {
+        val warnings = mutableSetOf<SingboxWarning>()
+        val singboxErrors = mutableSetOf<SingboxLinkError>()
+        var unrecognized = 0
+        for (fragment in entries) {
             val link = fragment.trim().removePrefix("\uFEFF")
-            if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
+            if (link.isBlank() || (subscription && link.startsWith('#'))) continue
+            val previousSize = profiles.size
+            if (SingboxLinkParser.recognizes(link)) {
+                when (val result = SingboxLinkParser.parse(link)) {
+                    is SingboxLink.Valid -> {
+                        profiles.add(ServerProfile(Engine.XRAY_SINGBOX, link, result.label))
+                        warnings.addAll(result.warnings)
+                    }
+                    is SingboxLink.Invalid -> singboxErrors.add(result.reason)
+                }
+            } else if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
                 when (val result = FreeTurnLinkParser.parse(link)) {
                     is FreeTurnImport.Invalid -> errors.add(result.error)
                     else -> freeTurnProfile(link, result)?.let(profiles::add)
@@ -36,13 +72,22 @@ object LinkParser {
             } else if (FreeTurnLinkParser.isBareCall(link)) {
                 errors.add(FreeTurnImportError.MISSING)
             } else {
-                detect(link)?.let(profiles::add)
+                detect(link)?.takeUnless { subscription && it.engine == Engine.XRAY_SINGBOX }?.let(profiles::add)
+            }
+            if (profiles.size == previousSize) {
+                unrecognized++
+            } else if (subscription && !SingboxLinkParser.recognizes(link)) {
+                decodedLabel(link)?.let { profiles[previousSize] = profiles[previousSize].copy(label = it) }
             }
         }
-        return ImportReport(profiles, errors)
+        return ImportReport(profiles, errors, unrecognized, warnings, singboxErrors)
     }
 
     fun detect(link: String): ServerProfile? {
+        if (SingboxLinkParser.recognizes(link)) {
+            val result = SingboxLinkParser.parse(link) as? SingboxLink.Valid ?: return null
+            return ServerProfile(Engine.XRAY_SINGBOX, link, result.label)
+        }
         if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
             return freeTurnProfile(link, FreeTurnLinkParser.parse(link))
         }
@@ -50,14 +95,11 @@ object LinkParser {
 
         val engine = when {
             // Xray / sing-box совместимые схемы
-            lower.startsWith("vless://") -> Engine.XRAY_SINGBOX
             lower.startsWith("vmess://") -> Engine.XRAY_SINGBOX
             lower.startsWith("trojan://") -> Engine.XRAY_SINGBOX
             lower.startsWith("ss://") -> Engine.XRAY_SINGBOX
             lower.startsWith("ssr://") -> Engine.XRAY_SINGBOX
             lower.startsWith("hysteria://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("hysteria2://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("hy2://") -> Engine.XRAY_SINGBOX
             lower.startsWith("tuic://") -> Engine.XRAY_SINGBOX
 
             // TrustTunnel
@@ -97,4 +139,10 @@ object LinkParser {
         }
         return "${engine.name} · ${UUID.randomUUID().toString().take(4)}"
     }
+
+    private fun decodedLabel(link: String): String? = link.substringAfter('#', "")
+        .takeIf { it.isNotEmpty() }
+        ?.let { runCatching { decodeUriComponent(it) }.getOrNull() }
+
+    private val uriSeparator = Regex(",\\s*(?=[A-Za-z][A-Za-z0-9+.-]*://)")
 }

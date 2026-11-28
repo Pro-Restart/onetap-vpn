@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
+import com.onetapvpn.parser.SubscriptionFailure
+import com.onetapvpn.parser.SubscriptionImporter
 import com.onetapvpn.profiles.AndroidProfileCatalogStore
 import com.onetapvpn.profiles.CatalogProfile
 import com.onetapvpn.profiles.CatalogResult
@@ -59,7 +61,8 @@ internal class PendingVpnPermission {
 internal class ConnectionScreenState(
     private val scope: CoroutineScope,
     private val store: ProfileCatalogStore,
-    private val io: CoroutineDispatcher = Dispatchers.IO
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val subscriptionImporter: SubscriptionImporter = SubscriptionImporter()
 ) {
     private var catalog by mutableStateOf(ProfileCatalog())
     val profiles get() = catalog.entries
@@ -73,6 +76,8 @@ internal class ConnectionScreenState(
         private set
     var message by mutableStateOf("Загрузите файл со ссылками")
     private var importing: Job? = null
+    var loadingSubscription by mutableStateOf(false)
+        private set
     private var importGeneration = 0L
     private val storageOperations = Channel<suspend () -> Unit>(Channel.UNLIMITED)
 
@@ -107,8 +112,7 @@ internal class ConnectionScreenState(
     fun clearCatalog() {
         if (!canClearCatalog) return
         clearingCatalog = true
-        importGeneration++
-        importing?.cancel()
+        cancelImport()
         storageOperations.trySend {
             when (withContext(io) { store.clear() }) {
                 is CatalogResult.Success -> {
@@ -139,15 +143,46 @@ internal class ConnectionScreenState(
             return
         }
         if (!canChangeCatalog) return
+        runImport("Не удалось прочитать файл", subscription = false) {
+            val stream = open() ?: throw IOException()
+            val content = readProfileText(stream)
+            coroutineContext.ensureActive()
+            LinkParser.parseWithReport(content)
+        }
+    }
+
+    fun importSubscription(url: String, httpConfirmed: Boolean = false) {
+        if (!canChangeCatalog) return
+        runImport("Не удалось загрузить подписку", subscription = true) {
+            subscriptionImporter.load(url, httpConfirmed)
+        }
+    }
+
+    fun cancelSubscription() {
+        if (!loadingSubscription) return
+        cancelImport()
+        message = "Загрузка подписки отменена"
+    }
+
+    private fun cancelImport() {
+        importGeneration++
         importing?.cancel()
-        val generation = ++importGeneration
+        loadingSubscription = false
+    }
+
+    private fun runImport(
+        failureMessage: String,
+        subscription: Boolean,
+        read: suspend () -> LinkParser.ImportReport
+    ) {
+        cancelImport()
+        val generation = importGeneration
+        loadingSubscription = subscription
         importing = scope.launch {
             try {
                 val (report, imported) = withContext(io) {
-                    val stream = open() ?: throw IOException()
-                    val content = readProfileText(stream)
+                    val parsed = read()
                     ensureActive()
-                    val parsed = LinkParser.parseWithReport(content)
                     val importedCatalog = parsed.profiles.takeIf { it.isNotEmpty() }?.let { ProfileCatalog.imported(it) }
                     parsed to importedCatalog
                 }
@@ -156,17 +191,29 @@ internal class ConnectionScreenState(
                 if (imported != null) save(imported)
                 val count = if (report.profiles.isEmpty()) "Ни одна ссылка не распознана"
                     else "Распознано профилей: ${report.profiles.size}"
-                val errors = report.freeTurnErrors.groupingBy { it }.eachCount().entries
-                    .joinToString("\n") { "${it.key.message} (${it.value})" }
-                message = if (errors.isEmpty()) count else "$count\n$errors"
+                val details = buildList {
+                    add(count)
+                    if (subscription && report.unrecognized > 0) add("Не распознано: ${report.unrecognized}")
+                    report.freeTurnErrors.groupingBy { it }.eachCount().forEach { (error, total) ->
+                        add("${error.message} ($total)")
+                    }
+                    report.singboxErrors.forEach { add(it.message) }
+                    report.singboxWarnings.forEach { add(it.message) }
+                }
+                message = details.joinToString("\n")
             } catch (e: CancellationException) {
                 throw e
+            } catch (failure: SubscriptionFailure) {
+                ensureActive()
+                message = failure.reason.message
             } catch (_: ProfileFileTooLarge) {
                 ensureActive()
                 message = "Размер файла превышает 1 МиБ"
             } catch (_: Exception) {
                 ensureActive()
-                message = "Не удалось прочитать файл"
+                message = failureMessage
+            } finally {
+                if (generation == importGeneration) loadingSubscription = false
             }
         }
     }

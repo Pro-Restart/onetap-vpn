@@ -15,6 +15,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -22,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
@@ -31,6 +33,8 @@ import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.SubscriptionFailure
+import com.onetapvpn.parser.subscriptionUri
 import com.onetapvpn.profiles.CatalogProfile
 import java.util.UUID
 
@@ -76,6 +80,7 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    var subscriptionDialog by remember { mutableStateOf(false) }
                     MainScreen(
                         profiles = screen.profiles,
                         selectedId = screen.selected?.id,
@@ -89,6 +94,8 @@ class MainActivity : ComponentActivity() {
                             { AppVpnService.stop(this, id) }
                         },
                         onPickFile = { filePicker.launch("text/plain") },
+                        onPickSubscription = { subscriptionDialog = true },
+                        onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = screen::select,
                         onClearCatalog = if (screen.canClearCatalog) {
                             {
@@ -101,6 +108,12 @@ class MainActivity : ComponentActivity() {
                             { blockedCaptcha = null }
                         } else null
                     )
+                    if (subscriptionDialog) {
+                        SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
+                            subscriptionDialog = false
+                            screen.importSubscription(url, cleartext)
+                        }
+                    }
                     captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
                         FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
                     }
@@ -210,6 +223,8 @@ private fun MainScreen(
     loadingCatalog: Boolean,
     canChangeCatalog: Boolean,
     onPickFile: () -> Unit,
+    onPickSubscription: () -> Unit,
+    onCancelSubscription: (() -> Unit)?,
     onSelectProfile: (UUID) -> Unit,
     onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
@@ -226,6 +241,12 @@ private fun MainScreen(
 
         OutlinedButton(onClick = onPickFile, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
             Text("Загрузить файл со ссылками (.txt)")
+        }
+        OutlinedButton(onClick = onPickSubscription, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
+            Text("Импортировать подписку")
+        }
+        if (onCancelSubscription != null) {
+            TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
         }
         if (onClearCatalog != null) {
             TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
@@ -270,6 +291,47 @@ private fun MainScreen(
             )
         }
     }
+}
+
+@Composable
+private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean) -> Unit) {
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var httpConfirmation by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (httpConfirmation) "Загрузка по HTTP" else "Импорт подписки") },
+        text = {
+            if (httpConfirmation) {
+                Text("URL и ответ будут переданы без шифрования. Продолжить загрузку?")
+            } else {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it; error = null },
+                    label = { Text("URL подписки") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    singleLine = true,
+                    isError = error != null,
+                    supportingText = { error?.let { Text(it) } }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (httpConfirmation) {
+                    onImport(input, true)
+                } else {
+                    try {
+                        if (subscriptionUri(input).scheme.equals("http", true)) httpConfirmation = true
+                        else onImport(input, false)
+                    } catch (failure: SubscriptionFailure) {
+                        error = failure.reason.message
+                    }
+                }
+            }) { Text(if (httpConfirmation) "Продолжить" else "Загрузить") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
+    )
 }
 
 @Composable

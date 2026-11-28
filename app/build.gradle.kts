@@ -100,6 +100,7 @@ dependencies {
     implementation("com.adguard.trusttunnel:trusttunnel-client-android:1.3.0")
     implementation("com.akuleshov7:ktoml-core:0.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.apache.httpcomponents.core5:httpcore5:5.3.4")
     implementation(files(freeTurnArchive).builtBy(prepareFreeTurnAar))
 
 implementation("com.google.android.material:material:1.12.0")

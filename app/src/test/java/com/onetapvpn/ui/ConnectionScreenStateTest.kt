@@ -2,6 +2,9 @@ package com.onetapvpn.ui
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.parser.SubscriptionExchange
+import com.onetapvpn.parser.SubscriptionImporter
+import com.onetapvpn.parser.SubscriptionTransport
 import com.onetapvpn.profiles.CatalogError
 import com.onetapvpn.profiles.CatalogResult
 import com.onetapvpn.profiles.ProfileCatalog
@@ -11,10 +14,13 @@ import java.io.IOException
 import java.io.InputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -227,6 +233,92 @@ class ConnectionScreenStateTest {
         assertTrue(job.isCancelled)
         assertTrue(closed)
         assertEquals(1, reads)
+    }
+
+    @Test fun subscriptionImportPersistsSelectionAndFailurePreservesPreviousCatalog() = runTest {
+        val store = FakeCatalogStore()
+        val io = StandardTestDispatcher(testScheduler)
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            if (uri.path == "/bad") throw IOException("synthetic secret")
+            SubscriptionExchange.Body("tt://synthetic#First\nvless://id@example.com:443#Last".toByteArray())
+        })
+        val state = ConnectionScreenState(backgroundScope, store, io, importer)
+        runCurrent()
+        state.importSubscription("https://example.com/list?token=synthetic")
+        runCurrent()
+        assertEquals(listOf("First", "Last"), state.profiles.map { it.profile.label })
+        assertEquals("First", state.selected?.profile?.label)
+        state.select(state.profiles.last().id)
+        runCurrent()
+        state.importSubscription("https://example.com/bad")
+        runCurrent()
+        assertEquals("Не удалось загрузить подписку", state.message)
+        assertEquals("Last", state.selected?.profile?.label)
+        val reopened = ConnectionScreenState(backgroundScope, store, io, importer)
+        runCurrent()
+        assertEquals(state.profiles, reopened.profiles)
+        assertEquals(state.selected, reopened.selected)
+    }
+
+    @Test fun subscriptionsAreCancelledByUserFileImportAndReset() = runTest {
+        val store = FakeCatalogStore()
+        var cancelled = 0
+        val importer = SubscriptionImporter(SubscriptionTransport {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled++
+            }
+        })
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
+        runCurrent()
+        state.import { importText("tt://old") }
+        runCurrent()
+        state.importSubscription("https://example.com/list")
+        runCurrent()
+        assertTrue(state.loadingSubscription)
+        state.cancelSubscription()
+        runCurrent()
+        assertEquals(1, cancelled)
+        assertFalse(state.loadingSubscription)
+        assertEquals("tt://old", state.selected?.profile?.rawLink)
+
+        state.importSubscription("https://example.com/list")
+        runCurrent()
+        state.import { importText("tt://replacement") }
+        runCurrent()
+        assertEquals(2, cancelled)
+        assertEquals("tt://replacement", store.snapshot?.selected?.profile?.rawLink)
+
+        state.importSubscription("https://example.com/list")
+        runCurrent()
+        state.clearCatalog()
+        runCurrent()
+        assertEquals(3, cancelled)
+        assertNull(store.snapshot)
+        assertTrue(state.profiles.isEmpty())
+    }
+
+    @Test fun aLateSubscriptionResponseCannotRepopulateAClearedCatalog() = runTest {
+        val store = FakeCatalogStore()
+        val late = CompletableDeferred<Unit>()
+        val importer = SubscriptionImporter(SubscriptionTransport {
+            withContext(NonCancellable) { late.await() }
+            SubscriptionExchange.Body("tt://late".toByteArray())
+        })
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
+        runCurrent()
+        state.import { importText("tt://old") }
+        runCurrent()
+        state.importSubscription("https://example.com/list")
+        runCurrent()
+        state.clearCatalog()
+        runCurrent()
+        late.complete(Unit)
+        runCurrent()
+        assertNull(store.snapshot)
+        assertTrue(state.profiles.isEmpty())
+        assertEquals("Сохранённые профили очищены", state.message)
     }
 
     private fun importText(content: String) = ByteArrayInputStream(content.toByteArray())
