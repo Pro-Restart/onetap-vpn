@@ -1,5 +1,7 @@
 import java.net.URI
 import java.security.MessageDigest
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 
 plugins {
     id("com.android.application")
@@ -7,9 +9,32 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val libboxArchive = layout.projectDirectory.file("libs/libbox.aar").asFile
+val hasIsolatedLibbox = libboxArchive.isFile && ZipFile(libboxArchive).use { archive ->
+    val classes = archive.getEntry("classes.jar") ?: return@use false
+    ZipInputStream(archive.getInputStream(classes)).use { entries ->
+        var foundRuntime = false
+        var foundApi = false
+        var hasConflictingClasses = false
+        while (true) {
+            val entry = entries.nextEntry ?: break
+            when {
+                entry.name == "com/onetapvpn/singbox/go/Seq.class" -> foundRuntime = true
+                entry.name == "com/onetapvpn/singbox/libbox/Libbox.class" -> foundApi = true
+                entry.name.startsWith("go/") && entry.name.endsWith(".class") -> hasConflictingClasses = true
+            }
+        }
+        foundRuntime && foundApi && !hasConflictingClasses
+    }
+}
+
 android {
     namespace = "com.onetapvpn"
     compileSdk = 35
+
+    if (hasIsolatedLibbox) {
+        sourceSets.getByName("main").java.srcDir("src/singbox/java")
+    }
 
     defaultConfig {
         applicationId = "com.onetapvpn"
@@ -88,6 +113,7 @@ val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
 }
 
 dependencies {
+    if (hasIsolatedLibbox) implementation(files(libboxArchive))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation(platform("androidx.compose:compose-bom:2024.09.02"))
