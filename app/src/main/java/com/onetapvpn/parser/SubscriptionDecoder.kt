@@ -11,6 +11,7 @@ internal enum class SubscriptionError(val message: String) {
     NETWORK("Не удалось загрузить подписку"),
     TIMEOUT("Время загрузки подписки истекло"),
     TOO_LARGE("Размер подписки превышает 1 МиБ"),
+    HTML_BODY("Сервер вернул HTML-страницу вместо списка серверов"),
     INVALID_BODY("Ожидается список URI в UTF-8 или Base64")
 }
 
@@ -22,6 +23,7 @@ internal fun decodeSubscription(
 ): LinkParser.ImportReport {
     if (bytes.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
     val text = utf8(bytes)
+    rejectHtml(text)
     val decoded = if (text.lineSequence().any { uriStart.containsMatchIn(it.trimStart()) }) {
         text
     } else {
@@ -33,9 +35,16 @@ internal fun decodeSubscription(
             throw SubscriptionFailure(SubscriptionError.INVALID_BODY)
         }
         if (content.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
-        utf8(content)
+        utf8(content).also(::rejectHtml)
     }
     return LinkParser.parseSubscription(decoded.lineSequence())
+}
+
+private fun rejectHtml(text: String) {
+    val start = text.trimStart { it.isWhitespace() || it == '\uFEFF' }
+    if (start.startsWith("<html", ignoreCase = true) || start.startsWith("<!DOCTYPE", ignoreCase = true)) {
+        throw SubscriptionFailure(SubscriptionError.HTML_BODY)
+    }
 }
 
 private val uriStart = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")

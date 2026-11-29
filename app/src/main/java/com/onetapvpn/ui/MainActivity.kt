@@ -108,7 +108,19 @@ class MainActivity : ComponentActivity() {
                             { blockedCaptcha = null }
                         } else null
                     )
-                    if (subscriptionDialog) {
+                    if (screen.awaitingFileHttpConfirmation) {
+                        AlertDialog(
+                            onDismissRequest = { screen.answerFileHttpConfirmation(false) },
+                            title = { Text("HTTP-подписки в файле") },
+                            text = { Text("URL и ответы HTTP-подписок передаются без шифрования. Загрузить их?") },
+                            confirmButton = {
+                                TextButton(onClick = { screen.answerFileHttpConfirmation(true) }) { Text("Загрузить") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { screen.answerFileHttpConfirmation(false) }) { Text("Пропустить") }
+                            }
+                        )
+                    } else if (subscriptionDialog) {
                         SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
                             subscriptionDialog = false
                             screen.importSubscription(url, cleartext)
@@ -246,7 +258,7 @@ private fun MainScreen(
             Text("Импортировать подписку")
         }
         if (onCancelSubscription != null) {
-            TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
+            TextButton(onClick = onCancelSubscription) { Text("Отменить импорт") }
         }
         if (onClearCatalog != null) {
             TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }

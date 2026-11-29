@@ -98,9 +98,9 @@ class SingboxImportTest {
     }
 
     @Test fun base64AndPlainTextPreserveOrderFragmentsAndCommas() {
-        val input = "\uFEFF$vless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
+        val input = "\uFEFF# ???\r\n \r\n$vless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
         val bytes = input.toByteArray()
-        val wrapped = Base64.getEncoder().encodeToString(bytes).chunked(39).joinToString("\r\n")
+        val wrapped = Base64.getEncoder().encodeToString(bytes).chunked(39).joinToString(" \r\n\t")
         val urlSafe = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         for (body in listOf(bytes, wrapped.toByteArray(), urlSafe.toByteArray())) {
             val report = decodeSubscription(body)
@@ -114,6 +114,23 @@ class SingboxImportTest {
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription(byteArrayOf(0xff.toByte())) })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription("!!".toByteArray()) })
         assertEquals(SubscriptionError.TOO_LARGE, failure { decodeSubscription(bytes, limit = bytes.size - 1) })
+    }
+
+    @Test fun urlSafeBase64WithUnderscoreAndMissingPadding() {
+        val plain = "#???\ntt://synthetic#Test"
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(plain.toByteArray())
+        assertTrue(encoded.contains('_'))
+        assertFalse(encoded.contains('='))
+        assertEquals("Test", decodeSubscription(encoded.toByteArray()).profiles.single().label)
+    }
+
+    @Test fun htmlStatusPagesHaveAnExplicitErrorBeforeParsingAnyUris() {
+        for (prefix in listOf("\uFEFF \r\n<!DOCTYPE html>", " \t<HtMl lang=\"en\">")) {
+            val status = "$prefix\n<body><title>3x-ui subscription status</title>\n$vless\n</body></html>"
+            assertEquals(SubscriptionError.HTML_BODY, failure { decodeSubscription(status.toByteArray()) })
+            val encoded = Base64.getEncoder().encode(status.toByteArray())
+            assertEquals(SubscriptionError.HTML_BODY, failure { decodeSubscription(encoded) })
+        }
     }
 
     @Test fun limitUsesActualBytesAfterDecompression() {
@@ -165,7 +182,10 @@ class SingboxImportTest {
                     socket.soTimeout = 5_000
                     val request = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                     assertEquals("GET /test?token=synthetic HTTP/1.1", request.readLine())
-                    while (!request.readLine().isNullOrEmpty()) Unit
+                    val headers = generateSequence { request.readLine()?.takeIf { it.isNotEmpty() } }
+                        .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+                    assertEquals("sing-box/1.14.4", headers["user-agent"])
+                    assertEquals("text/plain, */*", headers["accept"])
                     val output = socket.getOutputStream()
                     output.write(
                         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n" +

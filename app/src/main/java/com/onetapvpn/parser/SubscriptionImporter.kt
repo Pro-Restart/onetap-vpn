@@ -1,5 +1,6 @@
 package com.onetapvpn.parser
 
+import com.onetapvpn.model.ServerProfile
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -15,6 +16,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.hc.core5.http.HttpVersion
@@ -48,6 +51,44 @@ internal class SubscriptionImporter(
     private val transport: SubscriptionTransport = NetworkSubscriptionTransport,
     private val timeoutMillis: Long = 20_000
 ) {
+    suspend fun loadFile(content: String, confirmHttp: suspend () -> Boolean): LinkParser.ImportReport {
+        val profiles = mutableListOf<ServerProfile>()
+        val freeTurnErrors = mutableListOf<FreeTurnImportError>()
+        val warnings = mutableSetOf<SingboxWarning>()
+        val errors = mutableSetOf<SingboxLinkError>()
+        val subscriptionErrors = mutableListOf<SubscriptionError>()
+        var unrecognized = 0
+        var httpConfirmed: Boolean? = null
+
+        for (raw in content.lineSequence()) {
+            currentCoroutineContext().ensureActive()
+            val line = raw.trim().removePrefix("\uFEFF").trimStart()
+            if (line.isEmpty() || line.startsWith('#')) continue
+            val cleartext = line.startsWith("http://", ignoreCase = true)
+            val httpsSubscription = line.startsWith("https://", ignoreCase = true) &&
+                !FreeTurnLinkParser.isBareCall(line)
+            val report = if (cleartext || httpsSubscription) {
+                try {
+                    // Validate before asking for consent and before issuing a network request.
+                    subscriptionUri(line)
+                    if (cleartext && httpConfirmed == null) httpConfirmed = confirmHttp()
+                    load(line, httpConfirmed == true)
+                } catch (failure: SubscriptionFailure) {
+                    subscriptionErrors.add(failure.reason)
+                    continue
+                }
+            } else {
+                LinkParser.parseWithReport(line)
+            }
+            profiles.addAll(report.profiles)
+            freeTurnErrors.addAll(report.freeTurnErrors)
+            warnings.addAll(report.singboxWarnings)
+            errors.addAll(report.singboxErrors)
+            unrecognized += report.unrecognized
+        }
+        return LinkParser.ImportReport(profiles, freeTurnErrors, unrecognized, warnings, errors, subscriptionErrors)
+    }
+
     suspend fun load(input: String, httpConfirmed: Boolean): LinkParser.ImportReport {
         val initial = subscriptionUri(input)
         if (initial.scheme.equals("http", true) && !httpConfirmed) {
@@ -93,6 +134,8 @@ internal class SubscriptionImporter(
 private val URI.effectivePort get() = if (port >= 0) port else if (scheme.equals("https", true)) 443 else 80
 private const val CONNECT_TIMEOUT = 5_000
 private const val READ_TIMEOUT = 10_000
+private const val SUBSCRIPTION_USER_AGENT = "sing-box/1.14.4"
+private const val SUBSCRIPTION_ACCEPT = "text/plain, */*"
 
 private object NetworkSubscriptionTransport : SubscriptionTransport {
     override suspend fun get(uri: URI): SubscriptionExchange =
@@ -120,6 +163,8 @@ private class HttpsRequest(uri: URI) : SubscriptionRequest {
         readTimeout = READ_TIMEOUT
         instanceFollowRedirects = false
         useCaches = false
+        setRequestProperty("User-Agent", SUBSCRIPTION_USER_AGENT)
+        setRequestProperty("Accept", SUBSCRIPTION_ACCEPT)
         setRequestProperty("Accept-Encoding", "gzip")
         setRequestProperty("Connection", "close")
     }
@@ -146,6 +191,8 @@ private class HttpRequest(private val uri: URI) : SubscriptionRequest {
         val request = BasicClassicHttpRequest("GET", path).apply {
             version = HttpVersion.HTTP_1_1
             setHeader("Host", uri.rawAuthority)
+            setHeader("User-Agent", SUBSCRIPTION_USER_AGENT)
+            setHeader("Accept", SUBSCRIPTION_ACCEPT)
             setHeader("Accept-Encoding", "gzip")
             setHeader("Connection", "close")
         }

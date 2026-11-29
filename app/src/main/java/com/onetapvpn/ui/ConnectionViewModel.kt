@@ -19,6 +19,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +79,8 @@ internal class ConnectionScreenState(
     private var importing: Job? = null
     var loadingSubscription by mutableStateOf(false)
         private set
+    private var fileHttpConfirmation by mutableStateOf<CompletableDeferred<Boolean>?>(null)
+    val awaitingFileHttpConfirmation get() = fileHttpConfirmation != null
     private var importGeneration = 0L
     private val storageOperations = Channel<suspend () -> Unit>(Channel.UNLIMITED)
 
@@ -147,8 +150,22 @@ internal class ConnectionScreenState(
             val stream = open() ?: throw IOException()
             val content = readProfileText(stream)
             coroutineContext.ensureActive()
-            LinkParser.parseWithReport(content)
+            subscriptionImporter.loadFile(content, ::confirmFileHttp)
         }
+    }
+
+    private suspend fun confirmFileHttp(): Boolean = withContext(scope.coroutineContext.minusKey(Job)) {
+        val answer = CompletableDeferred<Boolean>()
+        fileHttpConfirmation = answer
+        try {
+            answer.await()
+        } finally {
+            if (fileHttpConfirmation === answer) fileHttpConfirmation = null
+        }
+    }
+
+    fun answerFileHttpConfirmation(confirmed: Boolean) {
+        fileHttpConfirmation?.complete(confirmed)
     }
 
     fun importSubscription(url: String, httpConfirmed: Boolean = false) {
@@ -161,7 +178,7 @@ internal class ConnectionScreenState(
     fun cancelSubscription() {
         if (!loadingSubscription) return
         cancelImport()
-        message = "Загрузка подписки отменена"
+        message = "Импорт отменён"
     }
 
     private fun cancelImport() {
@@ -177,7 +194,7 @@ internal class ConnectionScreenState(
     ) {
         cancelImport()
         val generation = importGeneration
-        loadingSubscription = subscription
+        loadingSubscription = true
         importing = scope.launch {
             try {
                 val (report, imported) = withContext(io) {
@@ -199,6 +216,9 @@ internal class ConnectionScreenState(
                     }
                     report.singboxErrors.forEach { add(it.message) }
                     report.singboxWarnings.forEach { add(it.message) }
+                    report.subscriptionErrors.groupingBy { it }.eachCount().forEach { (error, total) ->
+                        add(if (total == 1) error.message else "${error.message} ($total)")
+                    }
                 }
                 message = details.joinToString("\n")
             } catch (e: CancellationException) {

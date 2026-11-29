@@ -24,7 +24,8 @@ object LinkParser {
         val freeTurnErrors: List<FreeTurnImportError>,
         val unrecognized: Int,
         val singboxWarnings: Set<SingboxWarning>,
-        val singboxErrors: Set<SingboxLinkError>
+        val singboxErrors: Set<SingboxLinkError>,
+        val subscriptionErrors: List<SubscriptionError> = emptyList()
     )
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles

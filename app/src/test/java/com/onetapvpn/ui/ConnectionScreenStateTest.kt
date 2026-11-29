@@ -260,6 +260,56 @@ class ConnectionScreenStateTest {
         assertEquals(state.selected, reopened.selected)
     }
 
+    @Test fun txtImportExpandsHttpsSubscriptionsInPlaceAndReportsHtml() = runTest {
+        val store = FakeCatalogStore()
+        val requests = mutableListOf<String>()
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            requests.add(uri.path)
+            val body = if (uri.path == "/html") "<!DOCTYPE html><title>3x-ui</title>"
+                else "# Servers\nvless://synthetic@example.com:443#Second\nhy2://synthetic@example.net#Third"
+            SubscriptionExchange.Body(body.toByteArray())
+        })
+        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
+        runCurrent()
+        state.import {
+            importText("tt://synthetic#First\r\nhttps://example.org/list?token=synthetic\r\n" +
+                "https://example.org/html\r\nhttps://example.org/call/join/test_code\r\ntt://synthetic#Fourth")
+        }
+        runCurrent()
+        assertEquals(listOf("/list", "/html"), requests)
+        assertEquals(listOf("First", "Second", "Third", "Fourth"), state.profiles.map { it.profile.label })
+        assertEquals(state.profiles, store.snapshot?.entries)
+        assertEquals("First", state.selected?.profile?.label)
+        assertTrue(state.message.contains("Сервер вернул HTML-страницу вместо списка серверов"))
+        assertFalse(state.message.contains("token"))
+    }
+
+    @Test fun txtImportAsksOnceBeforeSendingAnyCleartextRequests() = runTest {
+        var requests = 0
+        val importer = SubscriptionImporter(SubscriptionTransport {
+            requests++
+            SubscriptionExchange.Body("tt://synthetic#Remote".toByteArray())
+        })
+        val state = ConnectionScreenState(backgroundScope, FakeCatalogStore(), StandardTestDispatcher(testScheduler), importer)
+        runCurrent()
+        state.import { importText("http://example.org/a\nhttp://example.org/b\ntt://synthetic#Local") }
+        runCurrent()
+        assertTrue(state.awaitingFileHttpConfirmation)
+        assertEquals(0, requests)
+        state.answerFileHttpConfirmation(false)
+        runCurrent()
+        assertFalse(state.awaitingFileHttpConfirmation)
+        assertEquals(0, requests)
+        assertEquals("Local", state.selected?.profile?.label)
+        state.import { importText("http://example.org/a\nhttp://example.org/b") }
+        runCurrent()
+        state.answerFileHttpConfirmation(true)
+        runCurrent()
+        assertFalse(state.awaitingFileHttpConfirmation)
+        assertEquals(2, requests)
+        assertEquals(listOf("Remote", "Remote"), state.profiles.map { it.profile.label })
+    }
+
     @Test fun subscriptionsAreCancelledByUserFileImportAndReset() = runTest {
         val store = FakeCatalogStore()
         var cancelled = 0
