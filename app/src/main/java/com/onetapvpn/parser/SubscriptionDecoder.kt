@@ -13,8 +13,15 @@ internal enum class SubscriptionError(val message: String) {
     TIMEOUT("Время загрузки подписки истекло"),
     TOO_LARGE("Размер подписки превышает 1 МиБ"),
     HTML_BODY("Сервер вернул HTML-страницу вместо списка серверов"),
+    CLASH_BODY("Панель вернула подписку Clash/Mihomo (YAML). Выберите экспорт в формате списка URI или Base64"),
     INVALID_BODY("Ожидается список URI в UTF-8 или Base64")
 }
+
+internal class SubscriptionResponseMetadata(
+    val status: Int,
+    val contentType: String? = null,
+    val contentEncoding: String? = null
+)
 
 internal class SubscriptionFailure(
     val reason: SubscriptionError,
@@ -24,16 +31,22 @@ internal class SubscriptionFailure(
 internal fun decodeSubscription(
     bytes: ByteArray,
     limit: Int = MAX_SUBSCRIPTION_BYTES,
-    httpStatus: Int? = null
+    metadata: SubscriptionResponseMetadata? = null
 ): LinkParser.ImportReport {
     if (bytes.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
-    fun invalidBody(): Nothing = throw SubscriptionFailure(
-        SubscriptionError.INVALID_BODY,
-        "${SubscriptionError.INVALID_BODY.message} (${bodyDiagnostic(bytes, httpStatus)})"
-    )
+    fun fail(reason: SubscriptionError, prefix: String? = null): Nothing {
+        val diagnostic = bodyDiagnostic(bytes, metadata, prefix)
+        throw SubscriptionFailure(reason, "${reason.message} ($diagnostic)")
+    }
+    fun checkFormat(text: String) {
+        if (text.startsWith("<html", ignoreCase = true) || text.startsWith("<!DOCTYPE", ignoreCase = true)) {
+            fail(SubscriptionError.HTML_BODY, "HTML")
+        }
+        if (clashProxies.containsMatchIn(text)) fail(SubscriptionError.CLASH_BODY, "proxies:")
+    }
 
-    val text = utf8(bytes) ?: invalidBody()
-    rejectHtml(text)
+    val text = utf8(bytes) ?: fail(SubscriptionError.INVALID_BODY)
+    checkFormat(text)
     if (text.hasUriLine()) return LinkParser.parseSubscription(text.lineSequence())
 
     val compact = text.filterNot(Char::isWhitespace)
@@ -41,21 +54,16 @@ internal fun decodeSubscription(
     val content = try {
         decoder.decode(compact)
     } catch (_: IllegalArgumentException) {
-        invalidBody()
+        fail(SubscriptionError.INVALID_BODY)
     }
     if (content.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
-    val decoded = utf8(content) ?: invalidBody()
-    rejectHtml(decoded)
-    if (!decoded.hasUriLine()) invalidBody()
+    val decoded = utf8(content) ?: fail(SubscriptionError.INVALID_BODY)
+    checkFormat(decoded)
+    if (!decoded.hasUriLine()) fail(SubscriptionError.INVALID_BODY)
     return LinkParser.parseSubscription(decoded.lineSequence())
 }
 
-private fun rejectHtml(text: String) {
-    if (text.startsWith("<html", ignoreCase = true) || text.startsWith("<!DOCTYPE", ignoreCase = true)) {
-        throw SubscriptionFailure(SubscriptionError.HTML_BODY)
-    }
-}
-
+private val clashProxies = Regex("^proxies[ \\t]*:(?=[ \\t\\r\\n]|$)", RegexOption.MULTILINE)
 private val uriStart = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
 private fun String.hasUriLine() = lineSequence().any { uriStart.containsMatchIn(it.trimStart()) }
 private fun Char.isLeadingBodyWhitespace() = isWhitespace() || this == '\uFEFF'
@@ -68,18 +76,43 @@ private fun utf8(bytes: ByteArray): String? = try {
 
 private val safeUriPrefixes = listOf("hysteria2://", "hy2://", "vless://", "tt://", "freeturn://", "https://", "http://")
 private val base64Prefix = Regex("[A-Za-z0-9+/_=-]+")
+private val safeContentTypes = setOf(
+    "text/plain", "text/html", "text/xml", "application/xml", "application/xhtml+xml",
+    "application/json", "text/json", "application/yaml", "text/yaml", "application/x-yaml",
+    "text/x-yaml", "application/octet-stream", "application/gzip", "application/x-gzip"
+)
+private val safeEncodings = setOf("gzip", "x-gzip", "deflate", "identity", "br", "zstd", "compress", "x-compress")
 
-private fun bodyDiagnostic(bytes: ByteArray, httpStatus: Int?): String {
-    // Classify the prefix with fixed labels only. A raw prefix could contain credentials.
-    val start = bytes.decodeToString(endIndex = minOf(bytes.size, 64))
-        .trimStart(Char::isLeadingBodyWhitespace).take(16)
-    val structure = safeUriPrefixes.firstOrNull { start.startsWith(it, ignoreCase = true) } ?: when {
+private fun bodyDiagnostic(bytes: ByteArray, metadata: SubscriptionResponseMetadata?, prefix: String?): String {
+    val status = metadata?.let { "HTTP ${it.status}, " }.orEmpty()
+    val type = safeHeaderValue(metadata?.contentType?.substringBefore(';'), safeContentTypes)
+    val encoding = safeHeaderValue(metadata?.contentEncoding, safeEncodings)
+    val structure = prefix ?: safeBodyPrefix(bytes)
+    return "$status${bytes.size} байт, Content-Type: $type, Content-Encoding: $encoding, префикс: $structure"
+}
+
+private fun safeHeaderValue(value: String?, allowed: Set<String>): String {
+    val normalized = value?.trim()?.lowercase().orEmpty()
+    return when {
+        normalized.isEmpty() -> "не указан"
+        normalized in allowed -> normalized
+        else -> "неизвестный"
+    }
+}
+
+private fun safeBodyPrefix(bytes: ByteArray): String {
+    // Emit fixed markers so that both unknown schemes and arbitrary payloads stay private.
+    val start = bytes.decodeToString(endIndex = minOf(bytes.size, 96))
+        .trimStart(Char::isLeadingBodyWhitespace).take(24)
+    val scheme = safeUriPrefixes.firstOrNull { start.startsWith(it, ignoreCase = true) }
+    return when {
+        scheme != null -> "$scheme***"
         start.isEmpty() -> "пустой"
-        start.startsWith('{') || start.startsWith('[') -> "JSON-подобный"
+        start.startsWith('{') -> "JSON ({…})"
+        start.startsWith('[') -> "JSON ([…])"
         start.startsWith('<') -> "разметка"
+        "://" in start || '@' in start -> "***"
         base64Prefix.matches(start.filterNot(Char::isWhitespace)) -> "Base64-подобный"
         else -> "неизвестный"
     }
-    val status = httpStatus?.let { "HTTP $it, " }.orEmpty()
-    return "$status${bytes.size} байт, префикс: $structure"
 }

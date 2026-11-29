@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Base64
+import java.util.zip.DeflaterOutputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -143,7 +144,7 @@ class SingboxImportTest {
         )
         val importer = SubscriptionImporter(SubscriptionTransport { uri ->
             assertEquals(url, uri.toString())
-            SubscriptionExchange.Body("$encoded\n".toByteArray(), 200)
+            SubscriptionExchange.Body("$encoded\n".toByteArray(), SubscriptionResponseMetadata(200))
         })
         val expectedLabels = (1..3).flatMap {
             listOf("🇫🇮 Финляндия-Hysteria2-$it(RUS)", "🇫🇮 Финляндия-Xray-$it(RUS)")
@@ -160,19 +161,54 @@ class SingboxImportTest {
     @Test fun invalidBodyHasStatusByteCountAndStructuralPrefixInBothImportPaths() = runTest {
         val url = "https://example.com/subscription?token=synthetic-url-token"
         val payloads = listOf(
-            "{\"synthetic-token\":\"synthetic-value\"}".toByteArray() to "JSON-подобный",
+            "{\"synthetic-token\":\"synthetic-value\"}".toByteArray() to "JSON ({…})",
             Base64.getEncoder().encode("synthetic-not-a-uri".toByteArray()) to "Base64-подобный",
             Base64.getEncoder().encode(byteArrayOf(0xff.toByte())) to "Base64-подобный",
             byteArrayOf() to "пустой"
         )
         for ((body, prefix) in payloads) {
             val code = if (body.isEmpty()) 204 else 200
-            val importer = SubscriptionImporter(SubscriptionTransport { SubscriptionExchange.Body(body, code) })
+            val metadata = SubscriptionResponseMetadata(code, "Text/Plain; charset=utf-8", "GZIP")
+            val importer = SubscriptionImporter(SubscriptionTransport { SubscriptionExchange.Body(body, metadata) })
             val error = runCatching { importer.load(url, false) }.exceptionOrNull() as SubscriptionFailure
             assertEquals(SubscriptionError.INVALID_BODY, error.reason)
-            val expected = "${SubscriptionError.INVALID_BODY.message} (HTTP $code, ${body.size} байт, префикс: $prefix)"
+            val expected = "${SubscriptionError.INVALID_BODY.message} (HTTP $code, ${body.size} байт, " +
+                "Content-Type: text/plain, Content-Encoding: gzip, префикс: $prefix)"
             assertEquals(expected, error.message)
             assertEquals(listOf(expected), importer.loadFile(url) { false }.subscriptionErrorMessages)
+        }
+    }
+
+    @Test fun diagnosticRedactsUriCredentialsAndUnknownHeaders() {
+        val cases = listOf(
+            ("vless://synth-user@host".toByteArray() + 0xff.toByte()) to "vless://***",
+            "unknown://synth-user@example.com".let { it.toByteArray() + 0xff.toByte() } to "***",
+            "synth-user@example.com?token=synthetic".toByteArray() to "***"
+        )
+        val metadata = SubscriptionResponseMetadata(200, "application/x-synthetic-token", "secret-token")
+        for ((body, prefix) in cases) {
+            val error = runCatching { decodeSubscription(body, metadata = metadata) }
+                .exceptionOrNull() as SubscriptionFailure
+            assertEquals(SubscriptionError.INVALID_BODY, error.reason)
+            assertEquals(
+                "${SubscriptionError.INVALID_BODY.message} (HTTP 200, ${body.size} байт, " +
+                    "Content-Type: неизвестный, Content-Encoding: неизвестный, префикс: $prefix)",
+                error.message
+            )
+        }
+    }
+
+    @Test fun identifiesClashYamlInPlainAndBase64Responses() {
+        val yaml = ("# Synthetic Clash document\nport: 7890\nproxies:\n" +
+            "  - {name: test, type: vless, server: example.com, uuid: synthetic}\n" +
+            "  - name: another\n    type: hysteria2\n    password: synthetic-password\n").toByteArray()
+        val metadata = SubscriptionResponseMetadata(200, "application/yaml")
+        for (body in listOf(yaml, Base64.getEncoder().encode(yaml))) {
+            val error = runCatching { decodeSubscription(body, metadata = metadata) }
+                .exceptionOrNull() as SubscriptionFailure
+            assertEquals(SubscriptionError.CLASH_BODY, error.reason)
+            assertTrue(error.message.contains("Content-Type: application/yaml, Content-Encoding: не указан, префикс: proxies:"))
+            assertFalse(error.message.contains("synthetic"))
         }
     }
 
@@ -191,7 +227,7 @@ class SingboxImportTest {
         }.toByteArray()
         assertEquals(512, readSubscriptionBody(ByteArrayInputStream(compressed), "gzip", limit = 512).size)
         assertEquals(SubscriptionError.TOO_LARGE, failure {
-            readSubscriptionBody(ByteArrayInputStream(compressed), "gzip", limit = 511)
+            readSubscriptionBody(ByteArrayInputStream(compressed), null, limit = 511)
         })
     }
 
@@ -204,7 +240,7 @@ class SingboxImportTest {
                 "/down" -> SubscriptionExchange.Redirect("http://example.com/servers")
                 "/cross" -> SubscriptionExchange.Redirect("https://example.net/servers")
                 "/loop" -> SubscriptionExchange.Redirect("/loop")
-                else -> SubscriptionExchange.Body(vless.toByteArray(), 200)
+                else -> SubscriptionExchange.Body(vless.toByteArray(), SubscriptionResponseMetadata(200))
             }
         })
         assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure {
@@ -223,9 +259,17 @@ class SingboxImportTest {
         assertEquals(SubscriptionError.TIMEOUT, failure { slow.load("https://example.com/servers", false) })
     }
 
-    @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = runBlocking {
+    @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = verifyChunkedSubscription("gzip")
+
+    @Test fun explicitHttpTransportDetectsGzipWithoutContentEncoding() = verifyChunkedSubscription(null)
+
+    @Test fun explicitHttpTransportReadsDeflate() = verifyChunkedSubscription("deflate")
+
+    private fun verifyChunkedSubscription(encoding: String?) = runBlocking {
+        val subscription = Base64.getEncoder().encode("$vless\n$hysteria\n".toByteArray())
         val payload = ByteArrayOutputStream().also { bytes ->
-            GZIPOutputStream(bytes).use { it.write(vless.toByteArray()) }
+            val compressed = if (encoding == "deflate") DeflaterOutputStream(bytes) else GZIPOutputStream(bytes)
+            compressed.use { it.write(subscription) }
         }.toByteArray()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5_000
@@ -238,9 +282,11 @@ class SingboxImportTest {
                         .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
                     assertEquals("sing-box/1.14.4", headers["user-agent"])
                     assertEquals("text/plain, */*", headers["accept"])
+                    assertEquals("gzip, deflate", headers["accept-encoding"])
+                    val encodingHeader = encoding?.let { "Content-Encoding: $it\r\n" }.orEmpty()
                     val output = socket.getOutputStream()
                     output.write(
-                        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n" +
+                        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n$encodingHeader" +
                             "Connection: close\r\n\r\n${payload.size.toString(16)}\r\n").toByteArray()
                     )
                     output.write(payload)
@@ -249,7 +295,7 @@ class SingboxImportTest {
             }
             val importer = SubscriptionImporter()
             val report = importer.load("http://127.0.0.1:${server.localPort}/test?token=synthetic", true)
-            assertEquals("One +", report.profiles.single().label)
+            assertEquals(listOf("One +", "Two"), report.profiles.map { it.label })
             response.join()
         }
     }

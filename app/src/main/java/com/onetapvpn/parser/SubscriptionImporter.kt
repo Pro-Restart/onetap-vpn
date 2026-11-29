@@ -1,6 +1,7 @@
 package com.onetapvpn.parser
 
 import com.onetapvpn.model.ServerProfile
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -11,6 +12,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -42,7 +44,7 @@ internal fun subscriptionUri(input: String): URI {
 
 internal sealed interface SubscriptionExchange {
     class Redirect(val location: String) : SubscriptionExchange
-    class Body(val bytes: ByteArray, val status: Int) : SubscriptionExchange
+    class Body(val bytes: ByteArray, val metadata: SubscriptionResponseMetadata) : SubscriptionExchange
 }
 
 internal fun interface SubscriptionTransport {
@@ -114,7 +116,7 @@ internal class SubscriptionImporter(
         var uri = initial
         repeat(4) { hop ->
             when (val response = transport.get(uri)) {
-                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes, httpStatus = response.status)
+                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes, metadata = response.metadata)
                 is SubscriptionExchange.Redirect -> {
                     if (hop == 3) throw SubscriptionFailure(SubscriptionError.REDIRECT)
                     val next = try {
@@ -138,6 +140,7 @@ private const val CONNECT_TIMEOUT = 5_000
 private const val READ_TIMEOUT = 10_000
 private const val SUBSCRIPTION_USER_AGENT = "sing-box/1.14.4"
 private const val SUBSCRIPTION_ACCEPT = "text/plain, */*"
+private const val SUBSCRIPTION_ACCEPT_ENCODING = "gzip, deflate"
 
 private object NetworkSubscriptionTransport : SubscriptionTransport {
     override suspend fun get(uri: URI): SubscriptionExchange =
@@ -167,14 +170,18 @@ private class HttpsRequest(uri: URI) : SubscriptionRequest {
         useCaches = false
         setRequestProperty("User-Agent", SUBSCRIPTION_USER_AGENT)
         setRequestProperty("Accept", SUBSCRIPTION_ACCEPT)
-        setRequestProperty("Accept-Encoding", "gzip")
+        // Android leaves decoding to the caller when Accept-Encoding is set explicitly.
+        setRequestProperty("Accept-Encoding", SUBSCRIPTION_ACCEPT_ENCODING)
         setRequestProperty("Connection", "close")
     }
 
     override fun execute(): SubscriptionExchange = subscriptionResponse(
-        connection.responseCode, connection.getHeaderField("Location")
+        code = connection.responseCode,
+        location = connection.getHeaderField("Location"),
+        contentType = connection.getHeaderField("Content-Type"),
+        contentEncoding = connection.getHeaderField("Content-Encoding")
     ) {
-        readSubscriptionBody(connection.inputStream, connection.getHeaderField("Content-Encoding"))
+        connection.inputStream
     }
 
     override fun close() { connection.disconnect() }
@@ -195,24 +202,38 @@ private class HttpRequest(private val uri: URI) : SubscriptionRequest {
             setHeader("Host", uri.rawAuthority)
             setHeader("User-Agent", SUBSCRIPTION_USER_AGENT)
             setHeader("Accept", SUBSCRIPTION_ACCEPT)
-            setHeader("Accept-Encoding", "gzip")
+            setHeader("Accept-Encoding", SUBSCRIPTION_ACCEPT_ENCODING)
             setHeader("Connection", "close")
         }
         connection.sendRequestHeader(request)
         connection.flush()
         val response = connection.receiveResponseHeader()
-        return subscriptionResponse(response.code, response.getFirstHeader("Location")?.value) {
+        return subscriptionResponse(
+            code = response.code,
+            location = response.getFirstHeader("Location")?.value,
+            contentType = response.getFirstHeader("Content-Type")?.value,
+            contentEncoding = response.getFirstHeader("Content-Encoding")?.value
+        ) {
             connection.receiveResponseEntity(response)
-            readSubscriptionBody(response.entity.content, response.entity.contentEncoding)
+            response.entity.content
         }
     }
 
     override fun close() { socket.close() }
 }
 
-private inline fun subscriptionResponse(code: Int, location: String?, body: () -> ByteArray): SubscriptionExchange =
+private inline fun subscriptionResponse(
+    code: Int,
+    location: String?,
+    contentType: String?,
+    contentEncoding: String?,
+    body: () -> InputStream
+): SubscriptionExchange =
     when (code) {
-        in 200..299 -> SubscriptionExchange.Body(if (code == 204 || code == 205) byteArrayOf() else body(), code)
+        in 200..299 -> SubscriptionExchange.Body(
+            if (code == 204 || code == 205) byteArrayOf() else readSubscriptionBody(body(), contentEncoding),
+            SubscriptionResponseMetadata(code, contentType, contentEncoding)
+        )
         301, 302, 303, 307, 308 -> SubscriptionExchange.Redirect(
             location?.takeIf { it.isNotBlank() } ?: throw SubscriptionFailure(SubscriptionError.REDIRECT)
         )
@@ -225,14 +246,25 @@ internal fun readSubscriptionBody(
     encoding: String?,
     limit: Int = MAX_SUBSCRIPTION_BYTES
 ): ByteArray {
-    val decoded = when (encoding?.trim()?.lowercase()) {
-        null, "", "identity" -> input
-        "gzip" -> GZIPInputStream(object : FilterInputStream(input) {
-            override fun close() = Unit
-        })
-        else -> throw IOException()
+    // Closing an unfinished Apache entity may drain it. The request closes the socket instead.
+    val source = BufferedInputStream(object : FilterInputStream(input) {
+        override fun close() = Unit
+    })
+    val decoded = when (val coding = encoding?.trim()?.lowercase().orEmpty()) {
+        "gzip", "x-gzip" -> GZIPInputStream(source)
+        "deflate" -> InflaterInputStream(source)
+        else -> {
+            source.mark(2)
+            val gzip = source.read() == 0x1f && source.read() == 0x8b
+            source.reset()
+            when {
+                gzip -> GZIPInputStream(source)
+                coding.isEmpty() || coding == "identity" -> source
+                else -> throw IOException()
+            }
+        }
     }
-    try {
+    decoded.use {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
@@ -248,8 +280,5 @@ internal fun readSubscriptionBody(
             if (count > limit - output.size()) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
             output.write(buffer, 0, count)
         }
-    } finally {
-        // Closing an unfinished Apache entity may drain it. The request closes the socket instead.
-        if (decoded !== input) runCatching { decoded.close() }
     }
 }
