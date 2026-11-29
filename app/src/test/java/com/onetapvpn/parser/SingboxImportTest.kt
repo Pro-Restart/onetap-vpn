@@ -124,6 +124,58 @@ class SingboxImportTest {
         assertEquals("Test", decodeSubscription(encoded.toByteArray()).profiles.single().label)
     }
 
+    @Test fun threeXUiSingleLineBase64ImportsAllSixProfiles() = runTest {
+        val name = "%F0%9F%87%AB%F0%9F%87%AE%20%D0%A4%D0%B8%D0%BD%D0%BB%D1%8F%D0%BD%D0%B4%D0%B8%D1%8F"
+        val links = (1..3).flatMap { index ->
+            listOf(
+                "hysteria2://test-user@example.com:33307?alpn=h3&obfs=salamander" +
+                    "&obfs-password=synthetic&security=tls&sni=example.com#$name-Hysteria2-$index%28RUS%29",
+                "vless://00000000-0000-4000-8000-00000000000$index@example.net:32947" +
+                    "?encryption=none&flow=xtls-rprx-vision&fp=chrome&pbk=$key&security=reality" +
+                    "&sid=b4f9&sni=example.org&spx=%2Fsynthetic&support-x25519mlkem768=true" +
+                    "&type=tcp#$name-Xray-$index(RUS)"
+            )
+        }
+        val encoded = Base64.getEncoder().encodeToString(links.joinToString("\n").toByteArray())
+        val url = "https://example.com/subscription(test)?label=(test)"
+        val withBom = Base64.getEncoder().encodeToString(
+            ("\uFEFF # comment\r\n\r\n" + links.joinToString(" \r\n")).toByteArray()
+        )
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            assertEquals(url, uri.toString())
+            SubscriptionExchange.Body("$encoded\n".toByteArray(), 200)
+        })
+        val expectedLabels = (1..3).flatMap {
+            listOf("🇫🇮 Финляндия-Hysteria2-$it(RUS)", "🇫🇮 Финляндия-Xray-$it(RUS)")
+        }
+        val wrapped = "\r\n \uFEFF " + withBom.chunked(79).joinToString(" \u00a0\r\n") + "\r\n"
+        for (report in listOf(importer.load("$url#local(RUS)", false), decodeSubscription(wrapped.toByteArray()))) {
+            assertEquals(links, report.profiles.map { it.rawLink })
+            assertEquals(0, report.unrecognized)
+            assertTrue(report.singboxErrors.isEmpty())
+            assertEquals(expectedLabels, report.profiles.map { it.label })
+        }
+    }
+
+    @Test fun invalidBodyHasStatusByteCountAndStructuralPrefixInBothImportPaths() = runTest {
+        val url = "https://example.com/subscription?token=synthetic-url-token"
+        val payloads = listOf(
+            "{\"synthetic-token\":\"synthetic-value\"}".toByteArray() to "JSON-подобный",
+            Base64.getEncoder().encode("synthetic-not-a-uri".toByteArray()) to "Base64-подобный",
+            Base64.getEncoder().encode(byteArrayOf(0xff.toByte())) to "Base64-подобный",
+            byteArrayOf() to "пустой"
+        )
+        for ((body, prefix) in payloads) {
+            val code = if (body.isEmpty()) 204 else 200
+            val importer = SubscriptionImporter(SubscriptionTransport { SubscriptionExchange.Body(body, code) })
+            val error = runCatching { importer.load(url, false) }.exceptionOrNull() as SubscriptionFailure
+            assertEquals(SubscriptionError.INVALID_BODY, error.reason)
+            val expected = "${SubscriptionError.INVALID_BODY.message} (HTTP $code, ${body.size} байт, префикс: $prefix)"
+            assertEquals(expected, error.message)
+            assertEquals(listOf(expected), importer.loadFile(url) { false }.subscriptionErrorMessages)
+        }
+    }
+
     @Test fun htmlStatusPagesHaveAnExplicitErrorBeforeParsingAnyUris() {
         for (prefix in listOf("\uFEFF \r\n<!DOCTYPE html>", " \t<HtMl lang=\"en\">")) {
             val status = "$prefix\n<body><title>3x-ui subscription status</title>\n$vless\n</body></html>"
@@ -152,7 +204,7 @@ class SingboxImportTest {
                 "/down" -> SubscriptionExchange.Redirect("http://example.com/servers")
                 "/cross" -> SubscriptionExchange.Redirect("https://example.net/servers")
                 "/loop" -> SubscriptionExchange.Redirect("/loop")
-                else -> SubscriptionExchange.Body(vless.toByteArray())
+                else -> SubscriptionExchange.Body(vless.toByteArray(), 200)
             }
         })
         assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure {

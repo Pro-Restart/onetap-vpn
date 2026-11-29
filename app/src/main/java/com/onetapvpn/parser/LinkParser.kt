@@ -25,7 +25,7 @@ object LinkParser {
         val unrecognized: Int,
         val singboxWarnings: Set<SingboxWarning>,
         val singboxErrors: Set<SingboxLinkError>,
-        val subscriptionErrors: List<SubscriptionError> = emptyList()
+        val subscriptionErrorMessages: List<String> = emptyList()
     )
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles

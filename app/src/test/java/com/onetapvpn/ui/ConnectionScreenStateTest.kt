@@ -240,7 +240,7 @@ class ConnectionScreenStateTest {
         val io = StandardTestDispatcher(testScheduler)
         val importer = SubscriptionImporter(SubscriptionTransport { uri ->
             if (uri.path == "/bad") throw IOException("synthetic secret")
-            SubscriptionExchange.Body("tt://synthetic#First\nvless://id@example.com:443#Last".toByteArray())
+            SubscriptionExchange.Body("tt://synthetic#First\nvless://id@example.com:443#Last".toByteArray(), 200)
         })
         val state = ConnectionScreenState(backgroundScope, store, io, importer)
         runCurrent()
@@ -267,7 +267,7 @@ class ConnectionScreenStateTest {
             requests.add(uri.path)
             val body = if (uri.path == "/html") "<!DOCTYPE html><title>3x-ui</title>"
                 else "# Servers\nvless://synthetic@example.com:443#Second\nhy2://synthetic@example.net#Third"
-            SubscriptionExchange.Body(body.toByteArray())
+            SubscriptionExchange.Body(body.toByteArray(), 200)
         })
         val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
         runCurrent()
@@ -288,7 +288,7 @@ class ConnectionScreenStateTest {
         var requests = 0
         val importer = SubscriptionImporter(SubscriptionTransport {
             requests++
-            SubscriptionExchange.Body("tt://synthetic#Remote".toByteArray())
+            SubscriptionExchange.Body("tt://synthetic#Remote".toByteArray(), 200)
         })
         val state = ConnectionScreenState(backgroundScope, FakeCatalogStore(), StandardTestDispatcher(testScheduler), importer)
         runCurrent()
@@ -354,7 +354,7 @@ class ConnectionScreenStateTest {
         val late = CompletableDeferred<Unit>()
         val importer = SubscriptionImporter(SubscriptionTransport {
             withContext(NonCancellable) { late.await() }
-            SubscriptionExchange.Body("tt://late".toByteArray())
+            SubscriptionExchange.Body("tt://late".toByteArray(), 200)
         })
         val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
         runCurrent()

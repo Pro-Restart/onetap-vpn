@@ -27,9 +27,11 @@ import org.apache.hc.core5.http.message.BasicClassicHttpRequest
 
 internal fun subscriptionUri(input: String): URI {
     return try {
-        val uri = URI(input.trim()).let { URI(it.toASCIIString()) }
+        val parsed = URI(input.trim().removePrefix("\uFEFF").trimStart())
+        // Fragments are local to the URL and must not be sent to the server.
+        val uri = URI(parsed.toASCIIString().substringBefore('#'))
         require(uri.scheme.equals("https", true) || uri.scheme.equals("http", true))
-        require(!uri.host.isNullOrEmpty() && uri.rawUserInfo == null && uri.rawFragment == null)
+        require(!uri.host.isNullOrEmpty() && uri.rawUserInfo == null)
         require(uri.port == -1 || uri.port in 1..65535)
         require(uri.rawAuthority?.endsWith(':') != true)
         uri
@@ -40,7 +42,7 @@ internal fun subscriptionUri(input: String): URI {
 
 internal sealed interface SubscriptionExchange {
     class Redirect(val location: String) : SubscriptionExchange
-    class Body(val bytes: ByteArray) : SubscriptionExchange
+    class Body(val bytes: ByteArray, val status: Int) : SubscriptionExchange
 }
 
 internal fun interface SubscriptionTransport {
@@ -56,7 +58,7 @@ internal class SubscriptionImporter(
         val freeTurnErrors = mutableListOf<FreeTurnImportError>()
         val warnings = mutableSetOf<SingboxWarning>()
         val errors = mutableSetOf<SingboxLinkError>()
-        val subscriptionErrors = mutableListOf<SubscriptionError>()
+        val subscriptionErrorMessages = mutableListOf<String>()
         var unrecognized = 0
         var httpConfirmed: Boolean? = null
 
@@ -74,7 +76,7 @@ internal class SubscriptionImporter(
                     if (cleartext && httpConfirmed == null) httpConfirmed = confirmHttp()
                     load(line, httpConfirmed == true)
                 } catch (failure: SubscriptionFailure) {
-                    subscriptionErrors.add(failure.reason)
+                    subscriptionErrorMessages.add(failure.message)
                     continue
                 }
             } else {
@@ -86,7 +88,7 @@ internal class SubscriptionImporter(
             errors.addAll(report.singboxErrors)
             unrecognized += report.unrecognized
         }
-        return LinkParser.ImportReport(profiles, freeTurnErrors, unrecognized, warnings, errors, subscriptionErrors)
+        return LinkParser.ImportReport(profiles, freeTurnErrors, unrecognized, warnings, errors, subscriptionErrorMessages)
     }
 
     suspend fun load(input: String, httpConfirmed: Boolean): LinkParser.ImportReport {
@@ -112,7 +114,7 @@ internal class SubscriptionImporter(
         var uri = initial
         repeat(4) { hop ->
             when (val response = transport.get(uri)) {
-                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes)
+                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes, httpStatus = response.status)
                 is SubscriptionExchange.Redirect -> {
                     if (hop == 3) throw SubscriptionFailure(SubscriptionError.REDIRECT)
                     val next = try {
@@ -210,7 +212,7 @@ private class HttpRequest(private val uri: URI) : SubscriptionRequest {
 
 private inline fun subscriptionResponse(code: Int, location: String?, body: () -> ByteArray): SubscriptionExchange =
     when (code) {
-        in 200..299 -> SubscriptionExchange.Body(if (code == 204 || code == 205) byteArrayOf() else body())
+        in 200..299 -> SubscriptionExchange.Body(if (code == 204 || code == 205) byteArrayOf() else body(), code)
         301, 302, 303, 307, 308 -> SubscriptionExchange.Redirect(
             location?.takeIf { it.isNotBlank() } ?: throw SubscriptionFailure(SubscriptionError.REDIRECT)
         )

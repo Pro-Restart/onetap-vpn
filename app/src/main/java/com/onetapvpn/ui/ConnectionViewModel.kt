@@ -216,8 +216,8 @@ internal class ConnectionScreenState(
                     }
                     report.singboxErrors.forEach { add(it.message) }
                     report.singboxWarnings.forEach { add(it.message) }
-                    report.subscriptionErrors.groupingBy { it }.eachCount().forEach { (error, total) ->
-                        add(if (total == 1) error.message else "${error.message} ($total)")
+                    report.subscriptionErrorMessages.groupingBy { it }.eachCount().forEach { (error, total) ->
+                        add(if (total == 1) error else "$error ($total)")
                     }
                 }
                 message = details.joinToString("\n")
@@ -225,7 +225,7 @@ internal class ConnectionScreenState(
                 throw e
             } catch (failure: SubscriptionFailure) {
                 ensureActive()
-                message = failure.reason.message
+                message = failure.message
             } catch (_: ProfileFileTooLarge) {
                 ensureActive()
                 message = "Размер файла превышает 1 МиБ"
