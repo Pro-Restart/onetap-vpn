@@ -38,6 +38,8 @@ internal class XraySingboxEngine(
             backend.prepare(config)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: SessionFailure) {
+            throw failure
         } catch (_: Exception) {
             throw SessionFailure("Не удалось проверить конфигурацию sing-box.", SessionError.INVALID_PROFILE)
         } catch (_: LinkageError) {
@@ -53,6 +55,8 @@ internal class XraySingboxEngine(
                     prepared.connect(id) { eventId, event -> if (id == eventId) onEvent(id, event) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (failure: SessionFailure) {
+                    throw failure
                 } catch (_: Exception) {
                     throw SessionFailure("Не удалось запустить sing-box.", SessionError.START)
                 } catch (_: LinkageError) {

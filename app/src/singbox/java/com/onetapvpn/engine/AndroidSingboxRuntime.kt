@@ -1,13 +1,13 @@
 package com.onetapvpn.engine
 
 import android.net.VpnService
+import com.onetapvpn.singbox.go.Seq
 import com.onetapvpn.singbox.libbox.CommandServer
 import com.onetapvpn.singbox.libbox.CommandServerHandler
 import com.onetapvpn.singbox.libbox.Libbox
 import com.onetapvpn.singbox.libbox.OverrideOptions
 import com.onetapvpn.singbox.libbox.SetupOptions
 import com.onetapvpn.singbox.libbox.SystemProxyStatus
-import com.onetapvpn.singbox.go.Seq
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -23,6 +23,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+internal object SingboxRuntimeBinding {
+    val runtime: SingboxRuntime = AndroidSingboxRuntime
+    fun attach(service: VpnService) = AndroidSingboxRuntime.attach(service)
+    fun detach(service: VpnService) = AndroidSingboxRuntime.detach(service)
+    fun tunnelDns(): String? = AndroidSingboxRuntime.tunnelDns()
+}
 
 internal object AndroidSingboxRuntime : SingboxRuntime {
     private class Host(val service: VpnService) {
@@ -45,12 +52,20 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
         }
     }
 
+    fun tunnelDns(): String? = host.get()?.takeIf { it.attached.get() }?.let {
+        SingboxAndroidPlatform.findPhysicalNetwork(it.service)?.links?.dnsServers
+            ?.firstOrNull { address -> !address.isLinkLocalAddress && !address.isLoopbackAddress }
+            ?.hostAddress?.substringBefore('%')
+    }
+
     override suspend fun prepare(config: String): PreparedVpnSession = withContext(Dispatchers.IO) {
         val current = host.get() ?: throw missingPermission()
         checkHost(current)
-        if (Libbox.version() != "1.14.4") {
+        // Libbox initializes the generated Seq binding, which loads libbox.so.
+        if (Libbox.version().removePrefix("v") != "1.14.4") {
             throw SessionFailure("Версия библиотеки sing-box не поддерживается.", SessionError.ENGINE)
         }
+        initialize(current.service)
         Libbox.checkConfig(config)
         NativeSession(current, config)
     }
@@ -121,7 +136,6 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     currentCoroutineContext().ensureActive()
                     if (stopping.get()) return@withContext
                     checkHost(owner)
-                    initialize(owner.service)
                     val command = Libbox.newCommandServer(Handler { onEvent(id, EngineEvent.DOWN) }, bridge)
                     server = command
                     command.start()

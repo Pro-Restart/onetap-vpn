@@ -44,6 +44,29 @@ internal class SingboxAndroidPlatform(
         val capabilities: NetworkCapabilities
     )
 
+    companion object {
+        fun findPhysicalNetwork(service: VpnService): PhysicalNetwork? =
+            service.getSystemService(ConnectivityManager::class.java)?.let { findPhysicalNetwork(it, null) }
+
+        @Suppress("DEPRECATION")
+        private fun findPhysicalNetwork(connectivity: ConnectivityManager, excluded: Network?): PhysicalNetwork? {
+            val default = connectivity.activeNetwork
+            return connectivity.allNetworks.mapNotNull { candidate ->
+                if (candidate == excluded) return@mapNotNull null
+                val caps = connectivity.getNetworkCapabilities(candidate) ?: return@mapNotNull null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) return@mapNotNull null
+                val links = connectivity.getLinkProperties(candidate) ?: return@mapNotNull null
+                if (links.interfaceName.isNullOrBlank()) return@mapNotNull null
+                PhysicalNetwork(candidate, links, caps)
+            }.maxByOrNull {
+                (if (it.network == default) 2 else 0) +
+                    (if (it.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 1 else 0)
+            }
+        }
+    }
+
     private val connectivity = requireNotNull(service.getSystemService(ConnectivityManager::class.java))
     private val networkState = MutableStateFlow<PhysicalNetwork?>(null)
     val network = networkState.asStateFlow()
@@ -72,24 +95,9 @@ internal class SingboxAndroidPlatform(
         refresh()
     }
 
-    @Suppress("DEPRECATION")
     private fun refresh(excluded: Network? = null) = synchronized(watchLock) {
         if (!watching || !active()) return@synchronized
-        val default = connectivity.activeNetwork
-        val candidates = connectivity.allNetworks.mapNotNull { candidate ->
-            if (candidate == excluded) return@mapNotNull null
-            val caps = connectivity.getNetworkCapabilities(candidate) ?: return@mapNotNull null
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            ) return@mapNotNull null
-            val links = connectivity.getLinkProperties(candidate) ?: return@mapNotNull null
-            if (links.interfaceName.isNullOrBlank()) return@mapNotNull null
-            PhysicalNetwork(candidate, links, caps)
-        }
-        networkState.value = candidates.maxByOrNull {
-            (if (it.network == default) 2 else 0) +
-                (if (it.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 1 else 0)
-        }
+        networkState.value = findPhysicalNetwork(connectivity, excluded)
     }
 
     fun publishNetwork(current: PhysicalNetwork?) {

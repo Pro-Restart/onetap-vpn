@@ -13,7 +13,7 @@ internal enum class SubscriptionError(val message: String) {
     TIMEOUT("Время загрузки подписки истекло"),
     TOO_LARGE("Размер подписки превышает 1 МиБ"),
     HTML_BODY("Сервер вернул HTML-страницу вместо списка серверов"),
-    CLASH_BODY("Панель вернула подписку Clash/Mihomo (YAML). Выберите экспорт в формате списка URI или Base64"),
+    CLASH_BODY("В подписке Clash/Mihomo (YAML) не удалось найти подходящие профили VLESS или Hysteria2"),
     INVALID_BODY("Ожидается список URI в UTF-8 или Base64")
 }
 
@@ -38,16 +38,20 @@ internal fun decodeSubscription(
         val diagnostic = bodyDiagnostic(bytes, metadata, prefix)
         throw SubscriptionFailure(reason, "${reason.message} ($diagnostic)")
     }
-    fun checkFormat(text: String) {
+    fun decodeText(text: String): LinkParser.ImportReport? {
         if (text.startsWith("<html", ignoreCase = true) || text.startsWith("<!DOCTYPE", ignoreCase = true)) {
             fail(SubscriptionError.HTML_BODY, "HTML")
         }
-        if (clashProxies.containsMatchIn(text)) fail(SubscriptionError.CLASH_BODY, "proxies:")
+        if (ClashYamlParser.recognizes(text)) {
+            val report = LinkParser.parseSubscription(ClashYamlParser.links(text).asSequence())
+            if (report.profiles.isEmpty()) fail(SubscriptionError.CLASH_BODY, "proxies:")
+            return report
+        }
+        return if (text.hasUriLine()) LinkParser.parseSubscription(text.lineSequence()) else null
     }
 
     val text = utf8(bytes) ?: fail(SubscriptionError.INVALID_BODY)
-    checkFormat(text)
-    if (text.hasUriLine()) return LinkParser.parseSubscription(text.lineSequence())
+    decodeText(text)?.let { return it }
 
     val compact = text.filterNot(Char::isWhitespace)
     val decoder = if ('-' in compact || '_' in compact) Base64.getUrlDecoder() else Base64.getDecoder()
@@ -58,12 +62,9 @@ internal fun decodeSubscription(
     }
     if (content.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
     val decoded = utf8(content) ?: fail(SubscriptionError.INVALID_BODY)
-    checkFormat(decoded)
-    if (!decoded.hasUriLine()) fail(SubscriptionError.INVALID_BODY)
-    return LinkParser.parseSubscription(decoded.lineSequence())
+    return decodeText(decoded) ?: fail(SubscriptionError.INVALID_BODY)
 }
 
-private val clashProxies = Regex("^proxies[ \\t]*:(?=[ \\t\\r\\n]|$)", RegexOption.MULTILINE)
 private val uriStart = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
 private fun String.hasUriLine() = lineSequence().any { uriStart.containsMatchIn(it.trimStart()) }
 private fun Char.isLeadingBodyWhitespace() = isWhitespace() || this == '\uFEFF'

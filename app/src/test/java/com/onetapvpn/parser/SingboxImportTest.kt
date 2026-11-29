@@ -198,9 +198,95 @@ class SingboxImportTest {
         }
     }
 
-    @Test fun identifiesClashYamlInPlainAndBase64Responses() {
+    @Test fun importsClashRealityAndHysteria2InPlainAndBase64Responses() {
+        val yaml = """
+            # Synthetic Clash document
+            port: 7890
+            proxies:
+              - name: "🇫🇮 Reality #1"
+                type: vless
+                server: example.com
+                port: 32947
+                uuid: synthetic-id
+                network: tcp
+                tls: true
+                flow: xtls-rprx-vision
+                servername: example.org
+                client-fingerprint: chrome
+                reality-opts: {public-key: $key, short-id: 0102}
+              - {name: Ignored, type: trojan, server: example.com, port: 443}
+              - {name: Invalid, type: hysteria2, server: 'bad host', port: 443, password: synthetic}
+              - name: "Hysteria + Salamander"
+                type: hysteria2
+                server: "2001:db8::1"
+                port: 33307
+                password: "synthetic:@+#%"
+                sni: example.net
+                alpn: [h3, hq]
+                obfs: salamander
+                obfs-password: "synthetic#obfs"
+                skip-cert-verify: true
+                up: 30 Mbps
+                down: 0.2 Gbps
+        """.trimIndent().toByteArray()
+        val metadata = SubscriptionResponseMetadata(200, "application/yaml")
+        for (body in listOf(yaml, Base64.getEncoder().encode(yaml))) {
+            val report = decodeSubscription(body, metadata = metadata)
+            assertEquals(listOf("🇫🇮 Reality #1", "Hysteria + Salamander"), report.profiles.map { it.label })
+            assertEquals(0, report.unrecognized)
+            val (vless, hy2) = report.profiles.map { valid(it.rawLink).outbound }
+            val realityTls = vless.getValue("tls").jsonObject
+            assertEquals("example.org", realityTls.getValue("server_name").jsonPrimitive.content)
+            assertEquals("0102", realityTls.getValue("reality").jsonObject.getValue("short_id").jsonPrimitive.content)
+            assertEquals(key, realityTls.getValue("reality").jsonObject.getValue("public_key").jsonPrimitive.content)
+            assertEquals("chrome", realityTls.getValue("utls").jsonObject.getValue("fingerprint").jsonPrimitive.content)
+            assertEquals("synthetic-id", vless.getValue("uuid").jsonPrimitive.content)
+            assertEquals("xtls-rprx-vision", vless.getValue("flow").jsonPrimitive.content)
+            assertEquals("33307", hy2.getValue("server_port").jsonPrimitive.content)
+            assertEquals("synthetic:@+#%", hy2.getValue("password").jsonPrimitive.content)
+            assertEquals("synthetic#obfs", hy2.getValue("obfs").jsonObject.getValue("password").jsonPrimitive.content)
+            assertEquals("30", hy2.getValue("up_mbps").jsonPrimitive.content)
+            assertEquals("200", hy2.getValue("down_mbps").jsonPrimitive.content)
+            val hysteriaTls = hy2.getValue("tls").jsonObject
+            assertEquals("example.net", hysteriaTls.getValue("server_name").jsonPrimitive.content)
+            assertEquals("true", hysteriaTls.getValue("insecure").jsonPrimitive.content)
+            assertEquals(listOf("h3", "hq"), hysteriaTls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(setOf(SingboxWarning.INSECURE_TLS), report.singboxWarnings)
+        }
+    }
+
+    @Test fun importsClashWebSocketAndGrpcTransportOptions() {
+        val yaml = """
+            proxies:
+              - name: WebSocket
+                type: vless
+                server: example.com
+                port: 443
+                uuid: synthetic
+                network: ws
+                tls: true
+                ws-opts:
+                  path: "/synthetic?key=a+b"
+                  headers: {Host: example.net, X-Demo: synthetic}
+                  max-early-data: 1024
+                  early-data-header-name: Sec-WebSocket-Protocol
+              - {name: gRPC, type: vless, server: example.com, port: 443, uuid: synthetic,
+                 network: grpc, tls: true, grpc-opts: {grpc-service-name: SyntheticService}}
+        """.trimIndent()
+        val (ws, grpc) = decodeSubscription(yaml.toByteArray()).profiles.map {
+            valid(it.rawLink).outbound.getValue("transport").jsonObject
+        }
+        assertEquals("/synthetic?key=a+b", ws.getValue("path").jsonPrimitive.content)
+        assertEquals("1024", ws.getValue("max_early_data").jsonPrimitive.content)
+        assertEquals("Sec-WebSocket-Protocol", ws.getValue("early_data_header_name").jsonPrimitive.content)
+        assertEquals("example.net", ws.getValue("headers").jsonObject.getValue("Host").jsonPrimitive.content)
+        assertEquals("synthetic", ws.getValue("headers").jsonObject.getValue("X-Demo").jsonPrimitive.content)
+        assertEquals("SyntheticService", grpc.getValue("service_name").jsonPrimitive.content)
+    }
+
+    @Test fun clashWithoutSupportedProfilesKeepsItsOwnDiagnostic() {
         val yaml = ("# Synthetic Clash document\nport: 7890\nproxies:\n" +
-            "  - {name: test, type: vless, server: example.com, uuid: synthetic}\n" +
+            "  - {name: test, type: vmess, server: example.com, uuid: synthetic}\n" +
             "  - name: another\n    type: hysteria2\n    password: synthetic-password\n").toByteArray()
         val metadata = SubscriptionResponseMetadata(200, "application/yaml")
         for (body in listOf(yaml, Base64.getEncoder().encode(yaml))) {

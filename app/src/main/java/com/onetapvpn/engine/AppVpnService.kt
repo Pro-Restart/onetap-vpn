@@ -98,6 +98,7 @@ class AppVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         AndroidFreeTurn.attach(this)
+        SingboxRuntimeBinding.attach(this)
         createNotificationChannel()
         binding = VpnServiceBinding(controller(applicationContext), scope, object : VpnServiceBinding.Actions {
             override fun startForeground() {
@@ -158,6 +159,7 @@ class AppVpnService : VpnService() {
         if (::binding.isInitialized) binding.destroy()
         scope.cancel()
         AndroidFreeTurn.detach(this)
+        SingboxRuntimeBinding.detach(this)
         showCaptchaNotification(null)
         super.onDestroy()
     }

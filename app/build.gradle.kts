@@ -13,18 +13,20 @@ val libboxArchive = layout.projectDirectory.file("libs/libbox.aar").asFile
 val hasIsolatedLibbox = libboxArchive.isFile && ZipFile(libboxArchive).use { archive ->
     val classes = archive.getEntry("classes.jar") ?: return@use false
     ZipInputStream(archive.getInputStream(classes)).use { entries ->
-        var foundRuntime = false
-        var foundApi = false
+        val requiredBindings = mutableSetOf(
+            "com/onetapvpn/singbox/go/Seq.class",
+            "com/onetapvpn/singbox/libbox/Libbox.class",
+            "com/onetapvpn/singbox/libbox/CommandServer.class",
+            "com/onetapvpn/singbox/libbox/PlatformInterface.class"
+        )
         var hasConflictingClasses = false
         while (true) {
             val entry = entries.nextEntry ?: break
-            when {
-                entry.name == "com/onetapvpn/singbox/go/Seq.class" -> foundRuntime = true
-                entry.name == "com/onetapvpn/singbox/libbox/Libbox.class" -> foundApi = true
-                entry.name.startsWith("go/") && entry.name.endsWith(".class") -> hasConflictingClasses = true
-            }
+            requiredBindings.remove(entry.name)
+            if (entry.name.startsWith("go/") && entry.name.endsWith(".class")) hasConflictingClasses = true
         }
-        foundRuntime && foundApi && !hasConflictingClasses
+        requiredBindings.isEmpty() && !hasConflictingClasses &&
+            listOf("arm64-v8a", "armeabi-v7a", "x86_64").any { archive.getEntry("jni/$it/libbox.so") != null }
     }
 }
 
@@ -34,6 +36,10 @@ android {
 
     if (hasIsolatedLibbox) {
         sourceSets.getByName("main").java.srcDir("src/singbox/java")
+        sourceSets.getByName("test").java.srcDir("src/singboxTest/java")
+        testOptions.unitTests.all { it.systemProperty("onetap.libbox.archive", libboxArchive.absolutePath) }
+    } else {
+        sourceSets.getByName("main").java.srcDir("src/noSingbox/java")
     }
 
     defaultConfig {
@@ -127,6 +133,7 @@ dependencies {
     implementation("com.akuleshov7:ktoml-core:0.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.apache.httpcomponents.core5:httpcore5:5.3.4")
+    implementation("org.yaml:snakeyaml:2.6")
     implementation(files(freeTurnArchive).builtBy(prepareFreeTurnAar))
 
 implementation("com.google.android.material:material:1.12.0")

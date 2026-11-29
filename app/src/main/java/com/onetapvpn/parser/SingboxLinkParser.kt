@@ -2,6 +2,7 @@ package com.onetapvpn.parser
 
 import java.net.URI
 import java.util.Base64
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -81,6 +82,8 @@ internal object SingboxLinkParser {
             supported(query["headerType"].orEmpty() in setOf("", "none"))
             supported(query["path"] == null && query["host"] == null && query["serviceName"] == null)
         }
+        supported(query["ws-headers"] == null || transport in setOf("ws", "httpupgrade"))
+        supported((query["ed"] == null && query["eh"] == null) || transport == "ws")
         val fingerprint = query["fp"] ?: if (security == "reality") "chrome" else null
         require(fingerprint == null || (security != "none" && fingerprint in fingerprints))
         require(security != "none" || (query["sni"] == null && query["alpn"] == null))
@@ -121,13 +124,29 @@ internal object SingboxLinkParser {
         supported(query["host"] == null || type in setOf("http", "ws", "httpupgrade"))
         optional("path", query["path"])
         optional("service_name", query["serviceName"])
+        query["ed"]?.let {
+            val bytes = it.toIntOrNull()
+            require(bytes != null && bytes >= 0)
+            put("max_early_data", bytes)
+        }
+        optional("early_data_header_name", query["eh"]?.also { require(httpToken.matches(it)) })
+        val headers = query["ws-headers"]?.let { Json.decodeFromString<Map<String, String>>(it) }
         query["host"]?.let { host ->
             require(host.isNotBlank())
             when (type) {
                 "http" -> put("host", csv(host))
-                "ws" -> put("headers", buildJsonObject { put("Host", host) })
+                "ws" -> require(headers?.keys.orEmpty().none { it.equals("Host", true) })
                 "httpupgrade" -> put("host", host)
             }
+        }
+        if (headers != null || (type == "ws" && query["host"] != null)) {
+            put("headers", buildJsonObject {
+                query["host"]?.takeIf { type == "ws" }?.let { put("Host", it) }
+                headers.orEmpty().forEach { (name, value) ->
+                    require(httpToken.matches(name) && value.none { it.isISOControl() })
+                    put(name, value)
+                }
+            })
         }
     }
 
@@ -151,6 +170,13 @@ internal object SingboxLinkParser {
             put("server", server)
             put("server_port", port)
             put("password", auth)
+            for (rate in listOf("up_mbps", "down_mbps")) {
+                query[rate]?.let {
+                    val mbps = it.toIntOrNull()
+                    require(mbps != null && mbps >= 0)
+                    put(rate, mbps)
+                }
+            }
             if (obfs != null) put("obfs", buildJsonObject {
                 put("type", obfs)
                 put("password", requireNotNull(obfsPassword))
@@ -201,6 +227,7 @@ internal object SingboxLinkParser {
 
     private class UnsupportedLink : IllegalArgumentException()
     private val realityKey = Regex("[A-Za-z0-9_-]{43}")
+    private val httpToken = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
     private const val hexDigits = "0123456789abcdefABCDEF"
     private val fingerprints = setOf(
         "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
@@ -208,9 +235,9 @@ internal object SingboxLinkParser {
     )
     private val vlessKeys = setOf(
         "security", "pbk", "sid", "sni", "fp", "flow", "type", "spx", "encryption", "alpn",
-        "headerType", "host", "path", "serviceName", "mode"
+        "headerType", "host", "path", "serviceName", "mode", "ed", "eh", "ws-headers"
     )
-    private val hysteriaKeys = setOf("obfs", "obfs-password", "alpn", "sni", "pinSHA256", "insecure")
+    private val hysteriaKeys = setOf("obfs", "obfs-password", "alpn", "sni", "pinSHA256", "insecure", "up_mbps", "down_mbps")
 }
 
 internal fun decodeUriComponent(raw: String): String = buildString(raw.length) {
