@@ -2,11 +2,20 @@ package com.onetapvpn.engine
 
 import android.net.VpnService
 import com.onetapvpn.singbox.go.Seq
+import com.onetapvpn.singbox.libbox.CommandClient
+import com.onetapvpn.singbox.libbox.CommandClientHandler
+import com.onetapvpn.singbox.libbox.CommandClientOptions
 import com.onetapvpn.singbox.libbox.CommandServer
 import com.onetapvpn.singbox.libbox.CommandServerHandler
+import com.onetapvpn.singbox.libbox.ConnectionEvents
 import com.onetapvpn.singbox.libbox.Libbox
+import com.onetapvpn.singbox.libbox.LogIterator
+import com.onetapvpn.singbox.libbox.OutboundGroupItemIterator
+import com.onetapvpn.singbox.libbox.OutboundGroupIterator
 import com.onetapvpn.singbox.libbox.OverrideOptions
 import com.onetapvpn.singbox.libbox.SetupOptions
+import com.onetapvpn.singbox.libbox.StatusMessage
+import com.onetapvpn.singbox.libbox.StringIterator
 import com.onetapvpn.singbox.libbox.SystemProxyStatus
 import java.io.IOException
 import java.nio.file.Files
@@ -19,6 +28,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -94,6 +104,7 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     tempPath = temp.toString()
                     crashReportSource = "onetap"
                     commandServerListenPort = 0
+                    logMaxLines = 128
                     debug = false
                     oomKillerEnabled = false
                     oomKillerDisabled = true
@@ -113,6 +124,7 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
         private val stopping = AtomicBoolean()
         private var platform: SingboxAndroidPlatform? = null
         private var server: CommandServer? = null
+        private var logClient: CommandClient? = null
 
         override suspend fun connect(id: Long, onEvent: (Long, EngineEvent) -> Unit) {
             withContext(Dispatchers.IO) {
@@ -133,7 +145,7 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     throw SessionFailure("Нет доступной сети для подключения sing-box.", SessionError.NETWORK)
                 }
                 onEvent(id, EngineEvent.CONNECTING)
-                lock.withLock {
+                val diagnostics = lock.withLock {
                     currentCoroutineContext().ensureActive()
                     if (stopping.get()) return@withContext
                     checkHost(owner)
@@ -143,9 +155,31 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                         server = command
                         command.start()
                         currentCoroutineContext().ensureActive()
-                        command.startOrReloadService(config, OverrideOptions())
+                        try {
+                            command.startOrReloadService(config, OverrideOptions())
+                        } catch (failure: Exception) {
+                            bridge.writeLog(failure.message.orEmpty(), isError = true)
+                            throw failure
+                        }
                         if (!bridge.hasTun) throw SingboxPlatformFailure("TUN was not established")
                         SingboxLog.event("BoxService started")
+                    }
+                    runCatching {
+                        Libbox.newCommandClient(CoreLogHandler(bridge), CommandClientOptions().apply {
+                            addCommand(Libbox.CommandLog)
+                        })
+                    }.onFailure { SingboxLog.failed("Create core log subscriber", it) }
+                        .getOrNull().also { logClient = it }
+                }
+                if (diagnostics != null) launch {
+                    try {
+                        if (!stopping.get()) {
+                            runCatching { diagnostics.connect() }
+                                .onFailure { if (!stopping.get()) SingboxLog.failed("Subscribe to core logs", it) }
+                        }
+                    } finally {
+                        // A disconnect racing with the start of the native call may precede its context creation.
+                        if (stopping.get()) runCatching { diagnostics.disconnect() }
                     }
                 }
                 currentCoroutineContext().ensureActive()
@@ -163,6 +197,10 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
             stopping.set(true)
             return withContext(Dispatchers.IO) {
                 lock.withLock {
+                    logClient?.let {
+                        runCatching { it.disconnect() }.onFailure { SingboxLog.failed("Stop core log subscriber", it) }
+                        logClient = null
+                    }
                     var closed = true
                     server?.let {
                         // Release the running instance before closing the command endpoint.
@@ -185,6 +223,28 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                 }
             }
         }
+    }
+
+    private class CoreLogHandler(private val platform: SingboxAndroidPlatform) : CommandClientHandler {
+        override fun writeLogs(messageList: LogIterator?) {
+            if (messageList == null) return
+            while (messageList.hasNext()) {
+                val entry = messageList.next() ?: continue
+                // libbox uses log.Level where Error = 2 and Warn = 3.
+                if (entry.level in 0..3) platform.writeLog(entry.message.orEmpty(), isError = entry.level < 3)
+            }
+        }
+
+        override fun connected() = Unit
+        override fun disconnected(message: String?) = Unit
+        override fun setDefaultLogLevel(level: Int) = Unit
+        override fun clearLogs() = Unit
+        override fun writeStatus(message: StatusMessage?) = Unit
+        override fun writeGroups(message: OutboundGroupIterator?) = Unit
+        override fun writeOutbounds(message: OutboundGroupItemIterator?) = Unit
+        override fun initializeClashMode(modeList: StringIterator?, currentMode: String?) = Unit
+        override fun updateClashMode(newMode: String?) = Unit
+        override fun writeConnectionEvents(events: ConnectionEvents?) = Unit
     }
 
     private class Handler(private val down: () -> Unit) : CommandServerHandler {

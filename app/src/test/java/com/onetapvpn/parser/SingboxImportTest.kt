@@ -64,6 +64,64 @@ class SingboxImportTest {
         assertEquals(SingboxLinkError.INVALID, invalid(vless.replace("text%2Bid", "%FF")))
     }
 
+    @Test fun realityUriAndClashProduceTheSameCompleteVisionOutbound() {
+        val uri = "vless://synthetic-id@example.com:443?encryption=none&flow=xtls-rprx-vision" +
+            "&fp=chrome&pbk=$key&security=reality&sid=0012&sni=example.net" +
+            "&spx=%2Fdemo&support-x25519mlkem768=true&type=tcp&packet_encoding=packetaddr"
+        val yaml = """
+            proxies:
+              - name: Synthetic Reality
+                type: vless
+                server: example.com
+                port: 443
+                uuid: synthetic-id
+                network: tcp
+                flow: xtls-rprx-vision
+                servername: example.net
+                client-fingerprint: Chrome
+                packet-encoding: packetaddr
+                reality-opts: {public-key: $key, short-id: 0012, support-x25519mlkem768: true}
+        """.trimIndent()
+        val yamlUri = decodeSubscription(yaml.toByteArray()).profiles.single().rawLink
+        val expected = Json.parseToJsonElement("""
+            {
+                "type": "vless",
+                "tag": "proxy",
+                "server": "example.com",
+                "server_port": 443,
+                "uuid": "synthetic-id",
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "example.net",
+                    "utls": {"enabled": true, "fingerprint": "chrome"},
+                    "reality": {"enabled": true, "public_key": "$key", "short_id": "0012"}
+                },
+                "domain_resolver": "bootstrap"
+            }
+        """.trimIndent())
+        for (link in listOf(uri, yamlUri)) {
+            val config = buildSingboxConfig(valid(link)) as SingboxConfig.Ready
+            val json = Json.parseToJsonElement(config.json).jsonObject
+            assertEquals(expected, json.getValue("outbounds").jsonArray.single())
+            assertEquals(Json.parseToJsonElement("""{"level":"warn","timestamp":false}"""), json.getValue("log"))
+        }
+    }
+
+    @Test fun realityDefaultsServerNameAndFingerprintWhenTheProfileLeavesThemBlank() {
+        val uri = "vless://synthetic@example.com:443?security=reality&pbk=$key&sni=&fp="
+        val yaml = """
+            proxies:
+              - {name: Reality, type: vless, server: example.com, port: 443, uuid: synthetic,
+                 reality-opts: {public-key: $key}}
+        """.trimIndent()
+        for (link in listOf(uri, decodeSubscription(yaml.toByteArray()).profiles.single().rawLink)) {
+            val tls = valid(link).outbound.getValue("tls").jsonObject
+            assertEquals("example.com", tls.getValue("server_name").jsonPrimitive.content)
+            assertEquals("chrome", tls.getValue("utls").jsonObject.getValue("fingerprint").jsonPrimitive.content)
+        }
+    }
+
     @Test fun hysteriaSupportsBothAliasesAndFailClosedDerPin() {
         val result = valid(hysteria)
         assertEquals(result.outbound, valid(hysteria.replace("hysteria2:", "hy2:")).outbound)

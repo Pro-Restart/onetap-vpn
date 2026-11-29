@@ -20,7 +20,10 @@ internal fun buildSingboxConfig(profile: SingboxLink.Valid): SingboxConfig {
         put("domain_resolver", "bootstrap")
     }
     val json = buildJsonObject {
-        put("log", buildJsonObject { put("disabled", true) })
+        put("log", buildJsonObject {
+            put("level", "warn")
+            put("timestamp", false)
+        })
         put("dns", buildJsonObject {
             put("servers", buildJsonArray {
                 add(buildJsonObject {

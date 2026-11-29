@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
+import android.util.Log
 import com.onetapvpn.singbox.libbox.BridgeOptions
 import com.onetapvpn.singbox.libbox.BridgeSession
 import com.onetapvpn.singbox.libbox.ConnectionOwner
@@ -177,6 +178,12 @@ internal class SingboxAndroidPlatform(
     }
 
     override fun usePlatformAutoDetectInterfaceControl() = true
+
+    fun writeLog(message: String, isError: Boolean) {
+        if (!active()) return
+        val diagnostic = singboxCoreDiagnostic(message)
+        if (isError) Log.e("XraySingboxCore", diagnostic) else Log.w("XraySingboxCore", diagnostic)
+    }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         this.listener = listener

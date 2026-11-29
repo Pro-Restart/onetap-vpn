@@ -91,8 +91,10 @@ internal object ClashYamlParser {
         fields.text("encryption")?.let { put("encryption", it) }
         fields.text("flow")?.let { put("flow", it) }
         if (tls || reality.isNotEmpty()) {
-            fields.text("servername")?.takeIf(String::isNotBlank)?.let { put("sni", it) }
-            fields.text("client-fingerprint")?.takeIf(String::isNotBlank)?.let { put("fp", it.lowercase()) }
+            val serverName = fields.text("servername")?.takeIf(String::isNotBlank)
+                ?: fields.text("sni")?.takeIf(String::isNotBlank)
+            serverName?.let { put("sni", it) }
+            fields.text("client-fingerprint")?.takeIf(String::isNotBlank)?.let { put("fp", it) }
         }
         reality.text("public-key")?.let { put("pbk", it) }
         reality.text("short-id")?.let { put("sid", it) }

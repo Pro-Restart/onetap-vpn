@@ -83,7 +83,9 @@ internal object SingboxLinkParser {
         }
         supported(query["ws-headers"] == null || transport in setOf("ws", "httpupgrade"))
         supported((query["ed"] == null && query["eh"] == null) || transport == "ws")
-        val fingerprint = query["fp"] ?: if (security == "reality") "chrome" else null
+        val fingerprint = query["fp"]?.takeUnless { security == "reality" && it.isBlank() }
+            ?.lowercase() ?: if (security == "reality") "chrome" else null
+        val serverName = if (security == "reality") query["sni"]?.takeIf(String::isNotBlank) ?: server else query["sni"]
         require(fingerprint == null || (security != "none" && fingerprint in fingerprints))
         require(security != "none" || (query["sni"] == null && query["alpn"] == null))
         val outbound = buildJsonObject {
@@ -95,7 +97,7 @@ internal object SingboxLinkParser {
             if (flow.isNotEmpty()) put("flow", flow)
             if (security != "none") put("tls", buildJsonObject {
                 put("enabled", true)
-                optional("server_name", query["sni"])
+                optional("server_name", serverName)
                 query["alpn"]?.let { put("alpn", csv(it)) }
                 if (fingerprint != null) put("utls", buildJsonObject {
                     put("enabled", true)
