@@ -28,7 +28,6 @@ internal object SingboxRuntimeBinding {
     val runtime: SingboxRuntime = AndroidSingboxRuntime
     fun attach(service: VpnService) = AndroidSingboxRuntime.attach(service)
     fun detach(service: VpnService) = AndroidSingboxRuntime.detach(service)
-    fun tunnelDns(): String? = AndroidSingboxRuntime.tunnelDns()
 }
 
 internal object AndroidSingboxRuntime : SingboxRuntime {
@@ -52,21 +51,18 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
         }
     }
 
-    fun tunnelDns(): String? = host.get()?.takeIf { it.attached.get() }?.let {
-        SingboxAndroidPlatform.findPhysicalNetwork(it.service)?.links?.dnsServers
-            ?.firstOrNull { address -> !address.isLinkLocalAddress && !address.isLoopbackAddress }
-            ?.hostAddress?.substringBefore('%')
-    }
-
     override suspend fun prepare(config: String): PreparedVpnSession = withContext(Dispatchers.IO) {
         val current = host.get() ?: throw missingPermission()
         checkHost(current)
-        // Libbox initializes the generated Seq binding, which loads libbox.so.
-        if (Libbox.version().removePrefix("v") != "1.14.4") {
-            throw SessionFailure("Версия библиотеки sing-box не поддерживается.", SessionError.ENGINE)
+        SingboxLog.stage("Load libbox") {
+            // Libbox initializes the generated Seq binding, which loads libbox.so.
+            if (Libbox.version().removePrefix("v") != "1.14.4") {
+                throw SessionFailure("Версия библиотеки sing-box не поддерживается.", SessionError.ENGINE)
+            }
         }
         initialize(current.service)
-        Libbox.checkConfig(config)
+        SingboxLog.stage("Libbox.checkConfig") { Libbox.checkConfig(config) }
+        SingboxLog.event("Libbox.checkConfig passed")
         NativeSession(current, config)
     }
 
@@ -105,7 +101,8 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                 })
                 initialized = true
             }
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            SingboxLog.failed("Libbox.setup", failure)
             throw SessionFailure("Не удалось безопасно подготовить библиотеку sing-box.", SessionError.ENGINE)
         }
     }
@@ -124,11 +121,15 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     currentCoroutineContext().ensureActive()
                     if (stopping.get()) return@withContext
                     SingboxAndroidPlatform(owner.service) { owner.attached.get() && !stopping.get() }
-                        .also { platform = it; it.startNetworkWatch() }
+                        .also {
+                            platform = it
+                            SingboxLog.stage("Start physical network monitor", it::startNetworkWatch)
+                        }
                 }
 
                 if (bridge.network.value == null) onEvent(id, EngineEvent.WAITING_FOR_NETWORK)
                 if (withTimeoutOrNull(30_000) { bridge.network.filterNotNull().first() } == null) {
+                    SingboxLog.event("Physical network monitor timed out")
                     throw SessionFailure("Нет доступной сети для подключения sing-box.", SessionError.NETWORK)
                 }
                 onEvent(id, EngineEvent.CONNECTING)
@@ -136,18 +137,22 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     currentCoroutineContext().ensureActive()
                     if (stopping.get()) return@withContext
                     checkHost(owner)
-                    val command = Libbox.newCommandServer(Handler { onEvent(id, EngineEvent.DOWN) }, bridge)
-                    server = command
-                    command.start()
-                    currentCoroutineContext().ensureActive()
-                    command.startOrReloadService(config, OverrideOptions())
-                    check(bridge.hasTun)
+                    SingboxLog.stage("Start BoxService") {
+                        SingboxLog.event("BoxService starting")
+                        val command = Libbox.newCommandServer(Handler { onEvent(id, EngineEvent.DOWN) }, bridge)
+                        server = command
+                        command.start()
+                        currentCoroutineContext().ensureActive()
+                        command.startOrReloadService(config, OverrideOptions())
+                        if (!bridge.hasTun) throw SingboxPlatformFailure("TUN was not established")
+                        SingboxLog.event("BoxService started")
+                    }
                 }
                 currentCoroutineContext().ensureActive()
                 bridge.network.collect { network ->
                     lock.withLock {
                         if (stopping.get()) return@collect
-                        bridge.publishNetwork(network)
+                        SingboxLog.stage("Publish physical network") { bridge.publishNetwork(network) }
                         onEvent(id, if (network == null) EngineEvent.WAITING_FOR_NETWORK else EngineEvent.CONNECTED)
                     }
                 }
@@ -161,15 +166,22 @@ internal object AndroidSingboxRuntime : SingboxRuntime {
                     var closed = true
                     server?.let {
                         // Release the running instance before closing the command endpoint.
-                        closed = runCatching { it.closeService() }.isSuccess
+                        closed = runCatching { it.closeService() }
+                            .onFailure { SingboxLog.failed("Stop BoxService", it) }.isSuccess
                         if (closed) {
-                            closed = runCatching { it.close() }.isSuccess
+                            closed = runCatching { it.close() }
+                                .onFailure { SingboxLog.failed("Close CommandServer", it) }.isSuccess
                             if (closed) server = null
                         }
                     }
                     val platformClosed = platform?.release() ?: true
                     if (platformClosed) platform = null
-                    if (closed && platformClosed) StopResult.RELEASED else StopResult.FAILED
+                    if (closed && platformClosed) {
+                        SingboxLog.event("BoxService stopped")
+                        StopResult.RELEASED
+                    } else {
+                        StopResult.FAILED
+                    }
                 }
             }
         }

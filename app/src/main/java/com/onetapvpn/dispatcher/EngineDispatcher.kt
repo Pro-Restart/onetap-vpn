@@ -14,7 +14,7 @@ internal class EngineDispatcher(context: Context) {
     private val appContext = context.applicationContext
     private val trustTunnel by lazy { TrustTunnelEngine(context.applicationContext) }
     private val amneziaWg by lazy { AmneziaWgEngine(context.applicationContext) }
-    private val singbox by lazy { XraySingboxEngine(SingboxRuntimeBinding.runtime, SingboxRuntimeBinding::tunnelDns) }
+    private val singbox by lazy { XraySingboxEngine(SingboxRuntimeBinding.runtime) }
 
     suspend fun prepare(profile: ServerProfile): PreparedVpnSession = when (profile.engine) {
         Engine.TRUSTTUNNEL -> trustTunnel.prepare(profile.rawLink)

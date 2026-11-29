@@ -26,15 +26,16 @@ import org.junit.Test
 class SingboxImportTest {
     private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
     private val vless = "vless://text%2Bid@example.com:443?security=reality&pbk=$key" +
-        "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo&future=1#One%20+"
+        "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo" +
+        "&support-x25519mlkem768=true&future=1#One%20+"
     private val hysteria = "hysteria2://demo%3Apass@[2001:db8::1]?obfs=salamander" +
         "&obfs-password=synthetic%2Btest&alpn=h3,hq&sni=example.org#Two"
 
-    @Test fun realityUsesTheOriginalNonUuidAndReadsSpiderXWithoutPuttingItInTheConfig() {
+    @Test fun realityAcceptsXrayCompatibilityParametersWithoutWarningsOrConfigChanges() {
         val result = valid(vless)
         assertEquals("One +", result.label)
         assertEquals("/demo", result.spiderX)
-        assertEquals(setOf(SingboxWarning.SPIDER_X), result.warnings)
+        assertTrue(result.warnings.isEmpty())
         val json = result.outbound
         val tls = json.getValue("tls").jsonObject
         assertEquals("text+id", json.getValue("uuid").jsonPrimitive.content)
@@ -44,7 +45,9 @@ class SingboxImportTest {
         assertEquals(key, tls.getValue("reality").jsonObject.getValue("public_key").jsonPrimitive.content)
         assertEquals("01ab", tls.getValue("reality").jsonObject.getValue("short_id").jsonPrimitive.content)
         assertFalse(json.containsKey("future"))
-        assertFalse(json.toString().contains("spx"))
+        val withoutExtras = vless.replace("&spx=%2Fdemo&support-x25519mlkem768=true", "")
+        assertEquals(valid(withoutExtras).outbound, json)
+        assertTrue(decodeSubscription(vless.toByteArray()).singboxWarnings.isEmpty())
     }
 
     @Test fun vlessTransportOptionsAndKnownInvalidModesAreChecked() {
@@ -75,25 +78,47 @@ class SingboxImportTest {
         assertEquals("example.org", tls.getValue("server_name").jsonPrimitive.content)
         assertEquals("false", tls.getValue("insecure").jsonPrimitive.content)
         assertEquals(listOf("h3", "hq"), tls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
+        val defaultTls = valid(hysteria.replace("&alpn=h3,hq", "")).outbound.getValue("tls").jsonObject
+        assertEquals(listOf("h3"), defaultTls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
         val pinned = valid(hysteria.replace("#Two", "&insecure=1&pinSHA256=${List(32) { "AB" }.joinToString(":")}"))
         assertEquals("ab".repeat(32), pinned.certificatePin)
         assertEquals(setOf(SingboxWarning.CERTIFICATE_PIN, SingboxWarning.INSECURE_TLS), pinned.warnings)
-        assertEquals(SingboxConfig.Error.CERTIFICATE_PIN_UNAVAILABLE, buildSingboxConfig(pinned, "192.0.2.53"))
+        assertEquals(SingboxConfig.Error.CERTIFICATE_PIN_UNAVAILABLE, buildSingboxConfig(pinned))
         assertEquals(SingboxLinkError.INVALID, invalid(hysteria.replace("&obfs-password=synthetic%2Btest", "")))
     }
 
     @Test fun configsRouteTunAndDnsThroughTheSelectedOutbound() {
         for (profile in listOf(valid(vless), valid(hysteria))) {
-            val result = buildSingboxConfig(profile, "192.0.2.53") as SingboxConfig.Ready
+            val result = buildSingboxConfig(profile) as SingboxConfig.Ready
             val json = Json.parseToJsonElement(result.json).jsonObject
             val tun = json.getValue("inbounds").jsonArray.single().jsonObject
             assertEquals("tun", tun.getValue("type").jsonPrimitive.content)
-            assertEquals(2, tun.getValue("address").jsonArray.size)
+            assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+                tun.getValue("address").jsonArray.map { it.jsonPrimitive.content })
             assertEquals("hijack", tun.getValue("dns_mode").jsonPrimitive.content)
-            assertEquals("proxy", json.getValue("route").jsonObject.getValue("final").jsonPrimitive.content)
+            assertEquals("true", tun.getValue("auto_route").jsonPrimitive.content)
+            assertEquals("gvisor", tun.getValue("stack").jsonPrimitive.content)
+            val route = json.getValue("route").jsonObject
+            assertEquals("true", route.getValue("auto_detect_interface").jsonPrimitive.content)
+            assertEquals("proxy", route.getValue("final").jsonPrimitive.content)
+            val (sniff, hijack) = route.getValue("rules").jsonArray.map { it.jsonObject }
+            assertEquals("53", sniff.getValue("port").jsonPrimitive.content)
+            assertEquals("sniff", sniff.getValue("action").jsonPrimitive.content)
+            assertEquals("dns", sniff.getValue("sniffer").jsonPrimitive.content)
+            assertEquals("tun-in", hijack.getValue("inbound").jsonPrimitive.content)
+            assertEquals("dns", hijack.getValue("protocol").jsonPrimitive.content)
+            assertEquals("hijack-dns", hijack.getValue("action").jsonPrimitive.content)
             val dns = json.getValue("dns").jsonObject
             assertEquals("tunnel-dns", dns.getValue("final").jsonPrimitive.content)
-            assertEquals("proxy", dns.getValue("servers").jsonArray.last().jsonObject.getValue("detour").jsonPrimitive.content)
+            val (bootstrap, doh) = dns.getValue("servers").jsonArray.map { it.jsonObject }
+            assertEquals("local", bootstrap.getValue("type").jsonPrimitive.content)
+            assertEquals("bootstrap", bootstrap.getValue("tag").jsonPrimitive.content)
+            assertFalse(bootstrap.containsKey("detour"))
+            assertEquals("https", doh.getValue("type").jsonPrimitive.content)
+            assertEquals("1.1.1.1", doh.getValue("server").jsonPrimitive.content)
+            assertEquals("/dns-query", doh.getValue("path").jsonPrimitive.content)
+            assertEquals("proxy", doh.getValue("detour").jsonPrimitive.content)
+            assertFalse(doh.containsKey("domain_resolver"))
             assertEquals("bootstrap", json.getValue("outbounds").jsonArray.single().jsonObject.getValue("domain_resolver").jsonPrimitive.content)
         }
     }
@@ -107,7 +132,7 @@ class SingboxImportTest {
             val report = decodeSubscription(body)
             assertEquals(listOf("One +", "Two", "Three++"), report.profiles.map { it.label })
             assertEquals(1, report.unrecognized)
-            assertEquals(setOf(SingboxWarning.SPIDER_X), report.singboxWarnings)
+            assertTrue(report.singboxWarnings.isEmpty())
             assertEquals(hysteria, report.profiles[1].rawLink)
         }
         val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$vless")

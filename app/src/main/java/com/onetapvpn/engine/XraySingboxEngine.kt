@@ -12,8 +12,7 @@ internal interface SingboxRuntime {
 }
 
 internal class XraySingboxEngine(
-    private val runtime: SingboxRuntime? = null,
-    private val tunnelDns: () -> String? = { null }
+    private val runtime: SingboxRuntime? = null
 ) {
     suspend fun prepare(rawLink: String): PreparedVpnSession {
         val profile = when (val parsed = SingboxLinkParser.parse(rawLink)) {
@@ -27,12 +26,10 @@ internal class XraySingboxEngine(
             "В этой сборке отсутствует совместимая нативная библиотека sing-box (libbox.aar).",
             SessionError.ENGINE
         )
-        val config = when (val result = buildSingboxConfig(profile, tunnelDns())) {
+        val config = when (val result = buildSingboxConfig(profile)) {
             is SingboxConfig.Ready -> result.json
             SingboxConfig.Error.CERTIFICATE_PIN_UNAVAILABLE ->
                 throw SessionFailure(SingboxWarning.CERTIFICATE_PIN.message, SessionError.INVALID_PROFILE)
-            SingboxConfig.Error.DNS_UNAVAILABLE ->
-                throw SessionFailure("Не настроен DNS для туннеля sing-box.", SessionError.NETWORK)
         }
         val prepared = try {
             backend.prepare(config)

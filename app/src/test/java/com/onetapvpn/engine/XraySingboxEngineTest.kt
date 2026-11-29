@@ -46,7 +46,7 @@ class XraySingboxEngineTest {
 
     @Test fun asyncBackendEventsAreScopedToTheAttemptAndStopIsIdempotentAfterRelease() = runTest {
         val backend = FakeRuntime()
-        val prepared = XraySingboxEngine(backend) { "192.0.2.53" }.prepare(link)
+        val prepared = XraySingboxEngine(backend).prepare(link)
         val events = mutableListOf<EngineEvent>()
         prepared.connect(5) { _, event -> events.add(event) }
         assertEquals(listOf(EngineEvent.WAITING_FOR_NETWORK), events)
@@ -63,7 +63,7 @@ class XraySingboxEngineTest {
             holdStart = true
             stop = StopResult.TIMED_OUT
         }
-        val engine = XraySingboxEngine(backend) { "192.0.2.53" }
+        val engine = XraySingboxEngine(backend)
         val controller = SessionController(backgroundScope, prepare = { engine.prepare(it.rawLink) })
         val owner = controller.attach()
         controller.connect(owner, profile(link))

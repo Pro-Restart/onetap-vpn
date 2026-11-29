@@ -13,7 +13,6 @@ internal enum class SingboxLinkError(val message: String) {
 }
 
 internal enum class SingboxWarning(val message: String) {
-    SPIDER_X("Параметр SpiderX распознан, но ядро sing-box его не применяет"),
     CERTIFICATE_PIN("Проверка pinSHA256 Hysteria2 недоступна в этой сборке"),
     INSECURE_TLS("В профиле Hysteria2 отключена стандартная проверка сертификата")
 }
@@ -110,8 +109,7 @@ internal object SingboxLinkParser {
             })
             if (!raw) put("transport", transport(transport, query))
         }
-        val warnings = if (spiderX != null) setOf(SingboxWarning.SPIDER_X) else emptySet()
-        return SingboxLink.Valid(label, outbound, spiderX, null, warnings)
+        return SingboxLink.Valid(label, outbound, spiderX, null, emptySet())
     }
 
     private fun transport(type: String, query: Map<String, String>): JsonObject = buildJsonObject {
@@ -185,7 +183,7 @@ internal object SingboxLinkParser {
                 put("enabled", true)
                 put("insecure", insecure)
                 optional("server_name", query["sni"])
-                query["alpn"]?.let { put("alpn", csv(it)) }
+                put("alpn", csv(query["alpn"] ?: "h3"))
             })
         }
         val warnings = buildSet {
@@ -234,7 +232,7 @@ internal object SingboxLinkParser {
         "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk"
     )
     private val vlessKeys = setOf(
-        "security", "pbk", "sid", "sni", "fp", "flow", "type", "spx", "encryption", "alpn",
+        "security", "pbk", "sid", "sni", "fp", "flow", "type", "spx", "support-x25519mlkem768", "encryption", "alpn",
         "headerType", "host", "path", "serviceName", "mode", "ed", "eh", "ws-headers"
     )
     private val hysteriaKeys = setOf("obfs", "obfs-password", "alpn", "sni", "pinSHA256", "insecure", "up_mbps", "down_mbps")
