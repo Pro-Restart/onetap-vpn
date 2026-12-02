@@ -109,6 +109,56 @@ class SingboxImportTest {
         }
     }
 
+    @Test fun sixClashNodesKeepTheirOwnEndpointCredentialsAndTlsFields() {
+        // Distinct final sextets also catch accidental decode/re-encode normalization.
+        fun publicKey(i: Int) = "-_0123456789".repeat(3) + "ABCDEF" + "BCD"[i / 2]
+        val yaml = buildString {
+            appendLine("proxies:")
+            for (i in 0 until 6) {
+                appendLine("  - name: node-$i")
+                appendLine("    server: node-$i.example.com")
+                appendLine("    port: ${3000 + i}")
+                if (i % 2 == 0) {
+                    appendLine("    type: hysteria2")
+                    appendLine("    password: secret-$i")
+                    appendLine("    obfs: salamander")
+                    appendLine("    obfs-password: obfs-$i")
+                    appendLine("    sni: mask-$i.example.net")
+                    appendLine("    alpn: [h3]")
+                } else {
+                    appendLine("    type: vless")
+                    appendLine("    uuid: user-$i")
+                    appendLine("    servername: mask-$i.example.net")
+                    appendLine("    reality-opts:")
+                    val indent = " ".repeat(5 + i)
+                    appendLine("${indent}public-key: '${publicKey(i)}'")
+                    appendLine("${indent}short-id: 000$i")
+                }
+            }
+        }
+        val profiles = decodeSubscription(yaml.toByteArray()).profiles
+        assertEquals(6, profiles.size)
+        profiles.forEachIndexed { i, profile ->
+            val config = buildSingboxConfig(valid(profile.rawLink)) as SingboxConfig.Ready
+            val out = Json.parseToJsonElement(config.json).jsonObject.getValue("outbounds").jsonArray.single().jsonObject
+            val tls = out.getValue("tls").jsonObject
+            assertEquals("node-$i.example.com", out.getValue("server").jsonPrimitive.content)
+            assertEquals((3000 + i).toString(), out.getValue("server_port").jsonPrimitive.content)
+            assertEquals("mask-$i.example.net", tls.getValue("server_name").jsonPrimitive.content)
+            if (i % 2 == 0) {
+                assertFalse(tls.containsKey("reality"))
+                assertEquals("secret-$i", out.getValue("password").jsonPrimitive.content)
+                assertEquals("obfs-$i", out.getValue("obfs").jsonObject.getValue("password").jsonPrimitive.content)
+            } else {
+                assertEquals(setOf("enabled", "server_name", "utls", "reality"), tls.keys)
+                assertEquals("user-$i", out.getValue("uuid").jsonPrimitive.content)
+                val reality = tls.getValue("reality").jsonObject
+                assertEquals(publicKey(i), reality.getValue("public_key").jsonPrimitive.content)
+                assertEquals("000$i", reality.getValue("short_id").jsonPrimitive.content)
+            }
+        }
+    }
+
     @Test fun realityNormalizesBase64AndHexWithoutDoubleDecoding() {
         val standardKey = Base64.getEncoder().encodeToString(keyBytes)
         assertTrue(key.startsWith("-__2"))

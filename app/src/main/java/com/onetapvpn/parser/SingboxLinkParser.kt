@@ -1,7 +1,6 @@
 package com.onetapvpn.parser
 
 import java.net.URI
-import java.util.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -230,10 +229,9 @@ internal object SingboxLinkParser {
     private fun normalizeRealityKey(value: String): String {
         val key = value.trim()
         require(urlRealityKey.matches(key) || standardRealityKey.matches(key))
-        val decoder = if ('+' in key || '/' in key) Base64.getDecoder() else Base64.getUrlDecoder()
-        val bytes = decoder.decode(key)
-        require(bytes.size == 32)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        if (key.length == 43 && urlRealityKey.matches(key)) return key
+        // Accept legacy standard/padded spelling without changing any key bits.
+        return key.removeSuffix("=").replace('+', '-').replace('/', '_')
     }
 
     private val urlRealityKey = Regex("[A-Za-z0-9_-]{43}=?")
