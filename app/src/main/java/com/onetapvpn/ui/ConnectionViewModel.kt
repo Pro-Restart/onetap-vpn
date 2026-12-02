@@ -197,8 +197,7 @@ internal class ConnectionScreenState(
                     report.freeTurnErrors.groupingBy { it }.eachCount().forEach { (error, total) ->
                         add("${error.message} ($total)")
                     }
-                    report.singboxErrors.forEach { add(it.message) }
-                    report.singboxWarnings.forEach { add(it.message) }
+                    if (!subscription && report.mihomoRejected > 0) add("Не распознано профилей Mihomo: ${report.mihomoRejected}")
                 }
                 message = details.joinToString("\n")
             } catch (e: CancellationException) {

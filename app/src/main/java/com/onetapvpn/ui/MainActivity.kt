@@ -36,6 +36,12 @@ import com.onetapvpn.parser.FreeTurnLinkParser
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.subscriptionUri
 import com.onetapvpn.profiles.CatalogProfile
+import com.onetapvpn.update.AppRelease
+import com.onetapvpn.update.AppUpdateJob
+import com.onetapvpn.update.AppUpdates
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
@@ -44,6 +50,8 @@ class MainActivity : ComponentActivity() {
     private val screen get() = model.screen
     private val pendingVpn get() = model.vpnPermission
     private val session by lazy { AppVpnService.states(applicationContext) }
+
+    private val updates by lazy { AppUpdates(applicationContext) }
 
     private var resumed by mutableStateOf(false)
     private var blockedCaptcha by mutableStateOf<Long?>(null)
@@ -70,6 +78,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppUpdateJob.schedule(applicationContext)
         readCaptchaAction(intent)
         setContent {
             val captcha by AndroidFreeTurn.captcha.state.collectAsState()
@@ -78,10 +87,34 @@ class MainActivity : ComponentActivity() {
                     session.collect { value = it }
                 }
             }
+            val update = produceState(updates.visible()) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        value = updates.visible()
+                        withContext(Dispatchers.IO) { updates.refresh() }
+                        value = updates.visible()
+                        delay(60_000)
+                    }
+                }
+            }
+            var dismissedTag by remember(update.value?.tag) { mutableStateOf<String?>(null) }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var subscriptionDialog by remember { mutableStateOf(false) }
                     MainScreen(
+                        update = update.value?.takeUnless { it.tag == dismissedTag },
+                        onDownloadUpdate = { release ->
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.url))
+                                    .addCategory(Intent.CATEGORY_BROWSABLE))
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                screen.message = "Браузер недоступен"
+                            }
+                        },
+                        onSnoozeUpdate = { release ->
+                            updates.snooze(release)
+                            dismissedTag = release.tag
+                        },
                         profiles = screen.profiles,
                         selectedId = screen.selected?.id,
                         selectedProfile = screen.selected?.profile,
@@ -215,6 +248,9 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun MainScreen(
+    update: AppRelease?,
+    onDownloadUpdate: (AppRelease) -> Unit,
+    onSnoozeUpdate: (AppRelease) -> Unit,
     profiles: List<CatalogProfile>,
     selectedId: UUID?,
     selectedProfile: ServerProfile?,
@@ -250,6 +286,19 @@ private fun MainScreen(
         }
         if (onClearCatalog != null) {
             TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
+        }
+
+        update?.let { release ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(if (release.engineUpdated) "Доступно обновление (вышла новая версия движка)"
+                         else "Доступно обновление")
+                    Row {
+                        TextButton(onClick = { onDownloadUpdate(release) }) { Text("Скачать APK") }
+                        TextButton(onClick = { onSnoozeUpdate(release) }) { Text("Позже") }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

@@ -26,6 +26,7 @@ class SingboxImportTest {
     private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
     private val vless = "vless://text%2Bid@example.com:443?security=reality&pbk=$key" +
         "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo&future=1#One%20+"
+    private val mihomoVless = vless.replace("text%2Bid", "00000000-0000-4000-8000-000000000001")
     private val hysteria = "hysteria2://demo%3Apass@[2001:db8::1]?obfs=salamander" +
         "&obfs-password=synthetic%2Btest&alpn=h3,hq&sni=example.org#Two"
 
@@ -98,19 +99,19 @@ class SingboxImportTest {
     }
 
     @Test fun base64AndPlainTextPreserveOrderFragmentsAndCommas() {
-        val input = "\uFEFF$vless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
+        val input = "\uFEFF$mihomoVless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
         val bytes = input.toByteArray()
         val wrapped = Base64.getEncoder().encodeToString(bytes).chunked(39).joinToString("\r\n")
         val urlSafe = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         for (body in listOf(bytes, wrapped.toByteArray(), urlSafe.toByteArray())) {
             val report = decodeSubscription(body)
-            assertEquals(listOf("One +", "Two", "Three++"), report.profiles.map { it.label })
+            assertEquals(listOf("Mihomo · VLESS 1", "Mihomo · Hysteria2 2", "Three++"), report.profiles.map { it.label })
             assertEquals(1, report.unrecognized)
-            assertEquals(setOf(SingboxWarning.SPIDER_X), report.singboxWarnings)
-            assertEquals(hysteria, report.profiles[1].rawLink)
+            assertEquals(1, report.mihomoRejected)
+            assertTrue(report.profiles[1].rawLink.contains("hq"))
         }
-        val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$vless")
-        assertEquals(listOf(hysteria, vless), file.profiles.drop(1).map { it.rawLink })
+        val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$mihomoVless")
+        assertEquals(listOf("Mihomo · Hysteria2 2", "Mihomo · VLESS 3"), file.profiles.drop(1).map { it.label })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription(byteArrayOf(0xff.toByte())) })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription("!!".toByteArray()) })
         assertEquals(SubscriptionError.TOO_LARGE, failure { decodeSubscription(bytes, limit = bytes.size - 1) })
@@ -135,7 +136,7 @@ class SingboxImportTest {
                 "/down" -> SubscriptionExchange.Redirect("http://example.com/servers")
                 "/cross" -> SubscriptionExchange.Redirect("https://example.net/servers")
                 "/loop" -> SubscriptionExchange.Redirect("/loop")
-                else -> SubscriptionExchange.Body(vless.toByteArray())
+                else -> SubscriptionExchange.Body(mihomoVless.toByteArray())
             }
         })
         assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure {
@@ -156,7 +157,7 @@ class SingboxImportTest {
 
     @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = runBlocking {
         val payload = ByteArrayOutputStream().also { bytes ->
-            GZIPOutputStream(bytes).use { it.write(vless.toByteArray()) }
+            GZIPOutputStream(bytes).use { it.write(mihomoVless.toByteArray()) }
         }.toByteArray()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5_000
@@ -177,7 +178,7 @@ class SingboxImportTest {
             }
             val importer = SubscriptionImporter()
             val report = importer.load("http://127.0.0.1:${server.localPort}/test?token=synthetic", true)
-            assertEquals("One +", report.profiles.single().label)
+            assertEquals("Mihomo · VLESS 1", report.profiles.single().label)
             response.join()
         }
     }
