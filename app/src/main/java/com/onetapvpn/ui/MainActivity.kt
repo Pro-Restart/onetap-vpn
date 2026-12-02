@@ -18,17 +18,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
 import com.onetapvpn.engine.AppVpnService
 import com.onetapvpn.engine.AndroidFreeTurn
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
+import com.onetapvpn.parser.MihomoProfiles
+import com.onetapvpn.parser.MihomoSubscription
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
     private var profilesState = mutableStateOf<List<ServerProfile>>(emptyList())
     private var selectedProfileState = mutableStateOf<ServerProfile?>(null)
-    private var statusMessageState = mutableStateOf("Загрузите файл со ссылками")
+    private var statusMessageState = mutableStateOf("Импортируйте файл или подписку")
+    private var importJob: Job? = null
 
     private var pendingProfile: ServerProfile? = null
     private var resumed by mutableStateOf(false)
@@ -61,6 +70,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val captcha by AndroidFreeTurn.captcha.state.collectAsState()
             val freeTurnError by AndroidFreeTurn.userError.collectAsState()
+            var subscriptionDialog by remember { mutableStateOf(false) }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     MainScreen(
@@ -68,13 +78,37 @@ class MainActivity : ComponentActivity() {
                         selectedProfile = selectedProfileState.value,
                         statusMessage = freeTurnError?.takeIf { selectedProfileState.value?.engine == Engine.FREETURN }
                             ?: statusMessageState.value,
-                        onPickFile = { filePicker.launch("text/plain") },
+                        onPickFile = { filePicker.launch("*/*") },
+                        onImportSubscription = { subscriptionDialog = true },
                         onSelectProfile = { selectedProfileState.value = it },
                         onConnectClick = { requestConnect() },
                         onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
                             { blockedCaptcha = null }
                         } else null
                     )
+                    if (subscriptionDialog) {
+                        var url by remember { mutableStateOf("") }
+                        AlertDialog(
+                            onDismissRequest = { subscriptionDialog = false },
+                            title = { Text("Подписка Clash/Mihomo") },
+                            text = {
+                                OutlinedTextField(
+                                    value = url,
+                                    onValueChange = { url = it },
+                                    label = { Text("URL подписки HTTPS") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation()
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(enabled = url.isNotBlank(), onClick = {
+                                    subscriptionDialog = false
+                                    loadSubscription(url)
+                                }) { Text("Импортировать") }
+                            },
+                            dismissButton = { TextButton(onClick = { subscriptionDialog = false }) { Text("Отмена") } }
+                        )
+                    }
                     captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
                         FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
                     }
@@ -107,22 +141,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadProfilesFrom(uri: Uri) {
-        AndroidFreeTurn.userError.value = null
-        try {
-            val content = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                ?: run { statusMessageState.value = "Не удалось прочитать файл"; return }
+    private fun loadProfilesFrom(uri: Uri) = importProfiles("Не удалось прочитать файл") {
+        val content = requireNotNull(contentResolver.openInputStream(uri)).use(MihomoSubscription::readText)
+        LinkParser.parseWithReport(content)
+    }
 
-            val report = LinkParser.parseWithReport(content)
-            val parsed = report.profiles
-            profilesState.value = parsed
-            selectedProfileState.value = parsed.firstOrNull()
-            val count = if (parsed.isEmpty()) "Ни одна ссылка не распознана" else "Распознано профилей: ${parsed.size}"
-            val errors = report.freeTurnErrors.groupingBy { it }.eachCount()
-                .entries.joinToString("\n") { "${it.key.message} (${it.value})" }
-            statusMessageState.value = listOf(count, errors).filter { it.isNotEmpty() }.joinToString("\n")
-        } catch (_: Exception) {
-            statusMessageState.value = "Не удалось прочитать файл"
+    private fun loadSubscription(url: String) = importProfiles("Не удалось импортировать подписку Mihomo") {
+        val result = requireNotNull(MihomoProfiles.subscription(MihomoSubscription.download(url)))
+        LinkParser.ImportReport(result.proxies, emptyList(), result.rejected)
+    }
+
+    private fun importProfiles(errorMessage: String, load: () -> LinkParser.ImportReport) {
+        importJob?.cancel()
+        AndroidFreeTurn.userError.value = null
+        statusMessageState.value = "Импорт…"
+        importJob = lifecycleScope.launch {
+            try {
+                val report = withContext(Dispatchers.IO) { load() }
+                val parsed = report.profiles
+                profilesState.value = parsed
+                selectedProfileState.value = parsed.firstOrNull()
+                val count = if (parsed.isEmpty()) "Профили не распознаны" else "Распознано профилей: ${parsed.size}"
+                val errors = report.freeTurnErrors.groupingBy { it }.eachCount()
+                    .entries.map { "${it.key.message} (${it.value})" }
+                val mihomo = if (report.mihomoRejected > 0) listOf(
+                    "Пропущено повреждённых или неподдерживаемых прокси: ${report.mihomoRejected}"
+                ) else emptyList()
+                statusMessageState.value = (listOf(count) + errors + mihomo).joinToString("\n")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                statusMessageState.value = errorMessage
+            }
         }
     }
 
@@ -148,10 +198,10 @@ class MainActivity : ComponentActivity() {
         try {
             AndroidFreeTurn.userError.value = null
             AppVpnService.start(this, profile)
-            statusMessageState.value = "Запуск подключения через ${profile.engine}…"
+            statusMessageState.value = "Запуск подключения через ${profile.engine.displayName}…"
         } catch (e: Exception) {
-            if (profile.engine != Engine.FREETURN) throw e
-            statusMessageState.value = "Не удалось запустить подключение FreeTurn."
+            if (profile.engine != Engine.FREETURN && profile.engine != Engine.MIHOMO) throw e
+            statusMessageState.value = "Не удалось запустить подключение ${profile.engine.displayName}."
         }
     }
 }
@@ -162,6 +212,7 @@ fun MainScreen(
     selectedProfile: ServerProfile?,
     statusMessage: String,
     onPickFile: () -> Unit,
+    onImportSubscription: () -> Unit,
     onSelectProfile: (ServerProfile) -> Unit,
     onConnectClick: () -> Unit,
     onOpenCaptcha: (() -> Unit)? = null
@@ -174,7 +225,11 @@ fun MainScreen(
             modifier = Modifier.padding(bottom = 16.dp))
 
         OutlinedButton(onClick = onPickFile, modifier = Modifier.fillMaxWidth()) {
-            Text("Загрузить файл со ссылками (.txt)")
+            Text("Импорт файла (.txt, .yaml)")
+        }
+
+        OutlinedButton(onClick = onImportSubscription, modifier = Modifier.fillMaxWidth()) {
+            Text("Импорт HTTPS-подписки")
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -205,7 +260,7 @@ fun MainScreen(
             modifier = Modifier.fillMaxWidth().height(64.dp)
         ) {
             Text(
-                text = selectedProfile?.let { "Подключиться (${it.engine})" } ?: "Подключиться",
+                text = selectedProfile?.let { "Подключиться (${it.engine.displayName})" } ?: "Подключиться",
                 fontSize = 18.sp
             )
         }
@@ -218,7 +273,10 @@ fun ProfileRow(profile: ServerProfile, isSelected: Boolean, onClick: () -> Unit)
     Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), onClick = onClick) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(profile.label, fontWeight = FontWeight.Medium)
-            Text(profile.engine.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(profile.engine.displayName, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
+
+private val Engine.displayName: String
+    get() = if (this == Engine.MIHOMO) "Mihomo" else name

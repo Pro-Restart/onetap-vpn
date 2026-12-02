@@ -4,7 +4,7 @@ package com.onetapvpn.model
  * Движки/протоколы, которые приложение умеет обслуживать.
  */
 enum class Engine {
-    XRAY_SINGBOX,
+    MIHOMO,
     TRUSTTUNNEL,
     AMNEZIA_WG,
     FREETURN

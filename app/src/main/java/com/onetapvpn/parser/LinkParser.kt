@@ -5,28 +5,27 @@ import com.onetapvpn.model.ServerProfile
 import java.net.URLDecoder
 import java.util.UUID
 
-/**
- * Разбирает файл со ссылками и определяет движок для каждой.
- *
- * ВАЖНО (история бага): в предыдущей версии функция `detect()` была написана
- * как цепочка `if (link.startsWith(prefix)) { ... } else if (...) ...`, и из-за
- * ошибки при её наборе почти все ветки при УДАЧНОМ совпадении вели туда же,
- * куда и полное несовпадение — то есть срабатывал возврат null для xray/
- * amnezia/freeturn-ссылок, и реально строился профиль только для tt://.
- * Здесь та же логика переписана через явный `when`, где каждая ветка сразу
- * возвращает готовый ServerProfile — так структурно невозможно случайно
- * перепутать ветку "совпало" с веткой "не совпало".
- */
 object LinkParser {
+    internal data class ImportReport(
+        val profiles: List<ServerProfile>,
+        val freeTurnErrors: List<FreeTurnImportError>,
+        val mihomoRejected: Int = 0
+    )
 
-    internal data class ImportReport(val profiles: List<ServerProfile>, val freeTurnErrors: List<FreeTurnImportError>)
+    private val separator = Regex("""\r?\n|,(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)""")
+    private val unsupported = setOf("vmess", "trojan", "ss", "ssr", "hysteria", "tuic")
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles
 
     internal fun parseWithReport(content: String): ImportReport {
+        MihomoProfiles.subscription(content.removePrefix("\uFEFF"))?.let {
+            return ImportReport(it.proxies, emptyList(), it.rejected)
+        }
         val profiles = mutableListOf<ServerProfile>()
         val errors = mutableListOf<FreeTurnImportError>()
-        for (fragment in content.splitToSequence(',', '\n')) {
+        var mihomoRejected = 0
+        var mihomoCount = 0
+        for (fragment in content.splitToSequence(separator)) {
             val link = fragment.trim().removePrefix("\uFEFF")
             if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
                 when (val result = FreeTurnLinkParser.parse(link)) {
@@ -35,14 +34,25 @@ object LinkParser {
                 }
             } else if (FreeTurnLinkParser.isBareCall(link)) {
                 errors.add(FreeTurnImportError.MISSING)
+            } else if (MihomoProfiles.recognizes(link)) {
+                val imported = MihomoProfiles.fromLink(link, mihomoCount + 1)
+                if (imported.isEmpty()) {
+                    mihomoRejected++
+                } else {
+                    mihomoCount += imported.size
+                    profiles.addAll(imported)
+                }
+            } else if (link.substringBefore("://").lowercase() in unsupported) {
+                mihomoRejected++
             } else {
                 detect(link)?.let(profiles::add)
             }
         }
-        return ImportReport(profiles, errors)
+        return ImportReport(profiles, errors, mihomoRejected)
     }
 
     fun detect(link: String): ServerProfile? {
+        if (MihomoProfiles.recognizes(link)) return MihomoProfiles.fromLink(link).firstOrNull()
         if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {
             val parsed = FreeTurnLinkParser.parse(link) as? FreeTurnImport.Valid ?: return null
             return ServerProfile(Engine.FREETURN, link, parsed.profile.mode.label)
@@ -50,17 +60,6 @@ object LinkParser {
         val lower = link.lowercase()
 
         val engine = when {
-            // Xray / sing-box совместимые схемы
-            lower.startsWith("vless://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("vmess://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("trojan://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("ss://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("ssr://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("hysteria://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("hysteria2://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("hy2://") -> Engine.XRAY_SINGBOX
-            lower.startsWith("tuic://") -> Engine.XRAY_SINGBOX
-
             // TrustTunnel
             lower.startsWith("tt://") -> Engine.TRUSTTUNNEL
 

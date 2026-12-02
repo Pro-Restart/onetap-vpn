@@ -7,8 +7,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val mihomoArchive = layout.projectDirectory.file("libs/mihomo.aar").asFile
+val hasMihomo = mihomoArchive.isFile
+
 android {
     namespace = "com.onetapvpn"
+    sourceSets.getByName("main").java.srcDir(if (hasMihomo) "src/mihomo/java" else "src/withoutMihomo/java")
     compileSdk = 35
 
     defaultConfig {
@@ -88,6 +92,10 @@ val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
 }
 
 dependencies {
+    if (hasMihomo) implementation(files(mihomoArchive))
+    implementation("org.snakeyaml:snakeyaml-engine:2.9")
+    implementation("com.google.protobuf:protobuf-javalite:3.25.5")
+
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation(platform("androidx.compose:compose-bom:2024.09.02"))
