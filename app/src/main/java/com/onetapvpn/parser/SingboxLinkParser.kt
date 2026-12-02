@@ -71,10 +71,11 @@ internal object SingboxLinkParser {
         supported(flow.isEmpty() || (flow == "xtls-rprx-vision" && raw && security != "none"))
         val spiderX = query["spx"]
         val pbk = query["pbk"]
-        val sid = query["sid"].orEmpty()
+        val sid = query["sid"].orEmpty().trim().lowercase()
         require(security == "reality" || (pbk == null && query["sid"] == null && spiderX == null))
+        val realityKey = pbk?.let(::normalizeRealityKey)
         if (security == "reality") {
-            require(pbk != null && realityKey.matches(pbk) && Base64.getUrlDecoder().decode(pbk).size == 32)
+            require(realityKey != null)
             require(sid.length <= 16 && sid.length % 2 == 0 && sid.all { it in hexDigits })
         }
         if (raw) {
@@ -105,7 +106,7 @@ internal object SingboxLinkParser {
                 })
                 if (security == "reality") put("reality", buildJsonObject {
                     put("enabled", true)
-                    put("public_key", requireNotNull(pbk))
+                    put("public_key", requireNotNull(realityKey))
                     put("short_id", sid)
                 })
             })
@@ -226,7 +227,17 @@ internal object SingboxLinkParser {
     }
 
     private class UnsupportedLink : IllegalArgumentException()
-    private val realityKey = Regex("[A-Za-z0-9_-]{43}")
+    private fun normalizeRealityKey(value: String): String {
+        val key = value.trim()
+        require(urlRealityKey.matches(key) || standardRealityKey.matches(key))
+        val decoder = if ('+' in key || '/' in key) Base64.getDecoder() else Base64.getUrlDecoder()
+        val bytes = decoder.decode(key)
+        require(bytes.size == 32)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    private val urlRealityKey = Regex("[A-Za-z0-9_-]{43}=?")
+    private val standardRealityKey = Regex("[A-Za-z0-9+/]{43}=?")
     private val httpToken = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
     private const val hexDigits = "0123456789abcdefABCDEF"
     private val fingerprints = setOf(

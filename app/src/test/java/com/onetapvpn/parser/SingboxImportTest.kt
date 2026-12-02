@@ -24,7 +24,8 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SingboxImportTest {
-    private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
+    private val keyBytes = byteArrayOf(0xfb.toByte(), 0xff.toByte(), 0xf6.toByte()) + ByteArray(29) { 7 }
+    private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(keyBytes)
     private val vless = "vless://text%2Bid@example.com:443?security=reality&pbk=$key" +
         "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo" +
         "&support-x25519mlkem768=true&future=1#One%20+"
@@ -66,7 +67,7 @@ class SingboxImportTest {
 
     @Test fun realityUriAndClashProduceTheSameCompleteVisionOutbound() {
         val uri = "vless://synthetic-id@example.com:443?encryption=none&flow=xtls-rprx-vision" +
-            "&fp=chrome&pbk=$key&security=reality&sid=0012&sni=example.net" +
+            "&fp=chrome&pbk=${key.replace("-", "%2D").replace("_", "%5F")}&security=reality&sid=0012&sni=example%2Enet" +
             "&spx=%2Fdemo&support-x25519mlkem768=true&type=tcp&packet_encoding=packetaddr"
         val yaml = """
             proxies:
@@ -80,7 +81,7 @@ class SingboxImportTest {
                 servername: example.net
                 client-fingerprint: Chrome
                 packet-encoding: packetaddr
-                reality-opts: {public-key: $key, short-id: 0012, support-x25519mlkem768: true}
+                reality-opts: {public-key: '$key', short-id: 0012, support-x25519mlkem768: true}
         """.trimIndent()
         val yamlUri = decodeSubscription(yaml.toByteArray()).profiles.single().rawLink
         val expected = Json.parseToJsonElement("""
@@ -106,6 +107,21 @@ class SingboxImportTest {
             assertEquals(expected, json.getValue("outbounds").jsonArray.single())
             assertEquals(Json.parseToJsonElement("""{"level":"warn","timestamp":false}"""), json.getValue("log"))
         }
+    }
+
+    @Test fun realityNormalizesBase64AndHexWithoutDoubleDecoding() {
+        val standardKey = Base64.getEncoder().encodeToString(keyBytes)
+        assertTrue(key.startsWith("-__2"))
+        assertTrue(standardKey.startsWith("+//2"))
+        for (encodedKey in listOf(key, "$key=", standardKey, standardKey.replace("+", "%2B"))) {
+            val link = "vless://synthetic@example.com:443?security=reality&pbk=$encodedKey" +
+                "&sid=%2000AB%20&sni=example.net"
+            val tls = valid(link).outbound.getValue("tls").jsonObject
+            val reality = tls.getValue("reality").jsonObject
+            assertEquals(key, reality.getValue("public_key").jsonPrimitive.content)
+            assertEquals("00ab", reality.getValue("short_id").jsonPrimitive.content)
+        }
+        assertEquals(SingboxLinkError.INVALID, invalid(vless.replace("pbk=$key", "pbk=%252D${key.drop(1)}")))
     }
 
     @Test fun realityDefaultsServerNameAndFingerprintWhenTheProfileLeavesThemBlank() {

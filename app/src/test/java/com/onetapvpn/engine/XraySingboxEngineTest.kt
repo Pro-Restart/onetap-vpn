@@ -2,6 +2,7 @@ package com.onetapvpn.engine
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
+import java.util.Base64
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runCurrent
@@ -12,6 +13,18 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class XraySingboxEngineTest {
     private val link = "vless://synthetic@example.com:443"
+
+    @Test fun realityDiagnosticsContainOnlyLengthsAndFormatFlags() = runTest {
+        val messages = mutableListOf<String>()
+        val engine = XraySingboxEngine(FakeRuntime(), messages::add)
+        val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
+        engine.prepare("$link?security=reality&pbk=$key&sid=00AB&sni=example.net")
+        engine.prepare(link)
+        assertEquals(
+            listOf("Reality pbkLen=43 sidLen=4 hasSni=true hasUtls=true pbkBase64Url=true sidHex=true"),
+            messages
+        )
+    }
 
     @Test fun doNotStopTheCurrentTunnelWhenNativeLibraryOrDerPinIsUnavailable() = runTest {
         var stops = 0
