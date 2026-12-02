@@ -97,6 +97,7 @@ class AppVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        MihomoEngine.attach(this)
         AndroidFreeTurn.attach(this)
         createNotificationChannel()
         binding = VpnServiceBinding(controller(applicationContext), scope, object : VpnServiceBinding.Actions {
@@ -157,6 +158,7 @@ class AppVpnService : VpnService() {
     override fun onDestroy() {
         if (::binding.isInitialized) binding.destroy()
         scope.cancel()
+        MihomoEngine.detach(this)
         AndroidFreeTurn.detach(this)
         showCaptchaNotification(null)
         super.onDestroy()

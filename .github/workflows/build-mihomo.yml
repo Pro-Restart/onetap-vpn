@@ -1,0 +1,68 @@
+name: Build Mihomo Android AAR
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'mihomo-bridge/**'
+      - '.github/workflows/build-mihomo.yml'
+  pull_request:
+    paths:
+      - 'mihomo-bridge/**'
+      - '.github/workflows/build-mihomo.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      GOTOOLCHAIN: local
+      GOFLAGS: '-p=2'
+    defaults:
+      run:
+        working-directory: mihomo-bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: mihomo-bridge/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: |
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          (
+            # sdkmanager closes stdin after accepting the final license.
+            set +o pipefail
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          )
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Vet and test Go bridge
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly ./...
+      - name: Build AAR
+        run: bash scripts/build-aar.sh "$RUNNER_TEMP/mihomo/mihomo.aar"
+      - name: Verify isolation against FreeTurn
+        run: |
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.2.1/freeturn.aar \
+            -o "$RUNNER_TEMP/freeturn.aar"
+          printf '%s  %s\n' 00664779fb72bf1015e8675db7c074354a93c04919a93a7643129c47d68df02c "$RUNNER_TEMP/freeturn.aar" | sha256sum --check
+          python3 scripts/verify-aar.py "$RUNNER_TEMP/mihomo/mihomo.aar" "$RUNNER_TEMP/freeturn.aar"
+          cd "$RUNNER_TEMP/mihomo"
+          sha256sum mihomo.aar > mihomo.aar.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-android-aar
+          path: |
+            ${{ runner.temp }}/mihomo/mihomo.aar
+            ${{ runner.temp }}/mihomo/mihomo.aar.sha256
+          if-no-files-found: error

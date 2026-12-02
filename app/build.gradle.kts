@@ -9,6 +9,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val mihomoArchive = layout.projectDirectory.file("libs/mihomo.aar").asFile
+val hasMihomo = mihomoArchive.isFile
+
 val libboxArchive = layout.projectDirectory.file("libs/libbox.aar").asFile
 val hasIsolatedLibbox = libboxArchive.isFile && ZipFile(libboxArchive).use { archive ->
     val classes = archive.getEntry("classes.jar") ?: return@use false
@@ -30,11 +33,9 @@ val hasIsolatedLibbox = libboxArchive.isFile && ZipFile(libboxArchive).use { arc
 
 android {
     namespace = "com.onetapvpn"
+    sourceSets.getByName("main").java.srcDir(if (hasMihomo) "src/mihomo/java" else "src/withoutMihomo/java")
     compileSdk = 35
-
-    if (hasIsolatedLibbox) {
-        sourceSets.getByName("main").java.srcDir("src/singbox/java")
-    }
+    if (hasIsolatedLibbox) sourceSets.getByName("main").java.srcDir("src/singbox/java")
 
     defaultConfig {
         applicationId = "com.onetapvpn"
@@ -65,10 +66,11 @@ android {
     }
 }
 
-val freeTurnArchive = layout.buildDirectory.file("freeturn/v4.2.1/freeturn.aar")
+val freeTurnVersion = "v4.2.1"
+val freeTurnArchive = layout.buildDirectory.file("freeturn/$freeTurnVersion/freeturn.aar")
 val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
     val expected = "00664779fb72bf1015e8675db7c074354a93c04919a93a7643129c47d68df02c"
-    val url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.2.1/freeturn.aar"
+    val url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/$freeTurnVersion/freeturn.aar"
     val offline = gradle.startParameter.isOffline
     outputs.file(freeTurnArchive)
     outputs.upToDateWhen { false }
@@ -91,7 +93,7 @@ val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
 
         if (!verified(archive)) {
             if (offline) {
-                throw GradleException("FreeTurn v4.2.1 needs a verified AAR at ${archive.path} for an offline build.")
+                throw GradleException("FreeTurn $freeTurnVersion needs a verified AAR at ${archive.path} for an offline build.")
             }
             archive.parentFile.mkdirs()
             val pending = temporaryDir.resolve("freeturn.aar")
@@ -114,6 +116,10 @@ val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
 
 dependencies {
     if (hasIsolatedLibbox) implementation(files(libboxArchive))
+    if (hasMihomo) implementation(files(mihomoArchive))
+    implementation("org.snakeyaml:snakeyaml-engine:2.9")
+    implementation("com.google.protobuf:protobuf-javalite:3.25.5")
+
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation(platform("androidx.compose:compose-bom:2024.09.02"))
@@ -126,7 +132,6 @@ dependencies {
     implementation("com.adguard.trusttunnel:trusttunnel-client-android:1.3.0")
     implementation("com.akuleshov7:ktoml-core:0.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
-    implementation("org.apache.httpcomponents.core5:httpcore5:5.3.4")
     implementation(files(freeTurnArchive).builtBy(prepareFreeTurnAar))
 
 implementation("com.google.android.material:material:1.12.0")

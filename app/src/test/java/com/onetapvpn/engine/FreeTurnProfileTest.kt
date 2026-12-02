@@ -66,9 +66,9 @@ class FreeTurnProfileTest {
 
     @Test fun `mixed import keeps order and reports unsupported FreeTurn inputs`() {
         val relay = link("provider" to "vk")
-        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()},$relay\nhttps://example.com/call/join/test_code\nvless://synthetic@example.com:443"
+        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()},$relay\nhttps://example.com/call/join/test_code\nvless://00000000-0000-4000-8000-000000000001@example.com:443"
         val report = LinkParser.parseWithReport(content)
-        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.XRAY_SINGBOX), report.profiles.map { it.engine })
+        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.MIHOMO), report.profiles.map { it.engine })
         assertEquals(listOf(FreeTurnImportError.FORMAT, FreeTurnImportError.MISSING), report.freeTurnErrors)
         assertEquals("FreeTurn Direct", report.profiles[1].label)
         assertEquals("FreeTurn Relay · требуется настройка", report.profiles[2].label)

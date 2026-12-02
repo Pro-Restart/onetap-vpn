@@ -29,20 +29,24 @@ object LinkParser {
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles
 
-    internal fun parseWithReport(content: String): ImportReport = parseEntries(
+    internal fun parseWithReport(content: String): ImportReport {
+        val yaml = MihomoProfiles.subscription(content.removePrefix("\uFEFF"))
+        if (yaml != null) return ImportReport(yaml.proxies, emptyList(), yaml.rejected, emptySet(), emptySet())
+        return parseEntries(
         content.lineSequence().flatMap { line ->
             val cleaned = line.trim().removePrefix("\uFEFF")
-            if (SingboxLinkParser.recognizes(cleaned)) {
+            if (MihomoProfiles.recognizes(cleaned) || SingboxLinkParser.recognizes(cleaned)) {
                 cleaned.split(uriSeparator).asSequence()
             } else {
                 val entries = cleaned.split(uriSeparator)
                 entries.asSequence().flatMap {
-                    if (SingboxLinkParser.recognizes(it.trim())) sequenceOf(it) else it.splitToSequence(',')
+                    if (MihomoProfiles.recognizes(it.trim()) || SingboxLinkParser.recognizes(it.trim())) sequenceOf(it) else it.splitToSequence(',')
                 }
             }
         },
         subscription = false
-    )
+        )
+    }
 
     internal fun parseSubscription(lines: Sequence<String>): ImportReport = parseEntries(lines, subscription = true)
 
@@ -56,7 +60,9 @@ object LinkParser {
             val link = fragment.trim().removePrefix("\uFEFF")
             if (link.isBlank() || (subscription && link.startsWith('#'))) continue
             val previousSize = profiles.size
-            if (SingboxLinkParser.recognizes(link)) {
+            if (MihomoProfiles.recognizes(link)) {
+                profiles.addAll(MihomoProfiles.fromLink(link, profiles.size + 1))
+            } else if (SingboxLinkParser.recognizes(link)) {
                 when (val result = SingboxLinkParser.parse(link)) {
                     is SingboxLink.Valid -> {
                         profiles.add(ServerProfile(Engine.XRAY_SINGBOX, link, result.label))
@@ -76,7 +82,7 @@ object LinkParser {
             }
             if (profiles.size == previousSize) {
                 unrecognized++
-            } else if (subscription && !SingboxLinkParser.recognizes(link)) {
+            } else if (subscription && profiles[previousSize].engine != Engine.MIHOMO && !SingboxLinkParser.recognizes(link)) {
                 decodedLabel(link)?.let { profiles[previousSize] = profiles[previousSize].copy(label = it) }
             }
         }
@@ -84,6 +90,7 @@ object LinkParser {
     }
 
     fun detect(link: String): ServerProfile? {
+        if (MihomoProfiles.recognizes(link)) return MihomoProfiles.fromLink(link).firstOrNull()
         if (SingboxLinkParser.recognizes(link)) {
             val result = SingboxLinkParser.parse(link) as? SingboxLink.Valid ?: return null
             return ServerProfile(Engine.XRAY_SINGBOX, link, result.label)

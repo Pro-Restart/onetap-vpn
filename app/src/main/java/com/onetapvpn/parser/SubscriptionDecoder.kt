@@ -22,6 +22,9 @@ internal fun decodeSubscription(
 ): LinkParser.ImportReport {
     if (bytes.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
     val text = utf8(bytes)
+    MihomoProfiles.subscription(text)?.let {
+        return LinkParser.ImportReport(it.proxies, emptyList(), it.rejected, emptySet(), emptySet())
+    }
     val decoded = if (text.lineSequence().any { uriStart.containsMatchIn(it.trimStart()) }) {
         text
     } else {
