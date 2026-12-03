@@ -100,6 +100,10 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var subscriptionDialog by remember { mutableStateOf(false) }
+                    if (vkAuth) {
+                        FreeTurnVkDialog(activityWindow = window, onDismiss = { vkAuth = false })
+                        return@Surface
+                    }
                     MainScreen(
                         update = update.value?.takeUnless { it.tag == dismissedTag },
                         onDownloadUpdate = { release ->
@@ -160,7 +164,6 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
-                    if (vkAuth) FreeTurnVkDialog(onDismiss = { vkAuth = false })
                     relayDraft?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null

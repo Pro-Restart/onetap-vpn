@@ -2,6 +2,10 @@ package com.onetapvpn.ui
 
 import android.net.http.SslError
 import android.util.Log
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceResponse
 import android.webkit.CookieManager
@@ -29,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.onetapvpn.BuildConfig
@@ -58,7 +61,7 @@ private fun diagnosticHost(url: String): String =
     android.net.Uri.parse(url).host?.lowercase()?.takeIf { it in vkLoginHosts } ?: "<other>"
 
 @Composable
-internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
+internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val jar = remember { CookieManager.getInstance() }
     var web by remember { mutableStateOf(false) }
@@ -113,90 +116,94 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
     }
 
     if (web) {
-        Dialog(
-            onDismissRequest = { if (!clearing) finish() },
-            properties = DialogProperties(
-                usePlatformDefaultWidth = false,
-                dismissOnBackPress = false,
-                dismissOnClickOutside = false,
-                securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn
-            )
-        ) {
-            Surface(modifier = Modifier.fillMaxSize()) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Row {
-                        TextButton(enabled = !clearing && trustedPage && pageError == null, onClick = ::save) {
-                            Text("Сохранить сессию")
-                        }
-                        TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
+        BackHandler { if (!clearing) finish() }
+        DisposableEffect(activityWindow) {
+            val secure = WindowManager.LayoutParams.FLAG_SECURE
+            val wasSecure = activityWindow.attributes.flags and secure != 0
+            if (!BuildConfig.DEBUG) activityWindow.addFlags(secure)
+            onDispose {
+                if (!BuildConfig.DEBUG && !wasSecure) activityWindow.clearFlags(secure)
+            }
+        }
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row {
+                    TextButton(enabled = !clearing && trustedPage && pageError == null, onClick = ::save) {
+                        Text("Сохранить сессию")
                     }
-                    message?.let { Text(it) }
-                    pageError?.let {
-                        Text(it)
-                        TextButton(onClick = {
-                            pageError = null
-                            val browser = view
-                            if (browser?.url?.let(::allowedVkLogin) == true) browser.reload()
-                            else browser?.loadUrl(vkLogin)
-                        }) { Text("Повторить") }
-                    }
-                    AndroidView(
-                        modifier = Modifier.weight(1f).fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                view = this
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                settings.databaseEnabled = true
-                                settings.loadsImagesAutomatically = true
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = true
-                                settings.javaScriptCanOpenWindowsAutomatically = true
-                                settings.setSupportMultipleWindows(false)
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                                settings.userAgentString = vkBrowserUserAgent(settings.userAgentString)
-                                jar.setAcceptCookie(true)
-                                jar.setAcceptThirdPartyCookies(this, true)
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                                        request.url.scheme?.lowercase() !in setOf("http", "https")
-
-                                    override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                                        trustedPage = false
-                                        pageError = null
-                                        Log.d(vkAuthTag, "pageStarted host=${diagnosticHost(url)}")
-                                    }
-
-                                    override fun onPageFinished(view: WebView, url: String) {
-                                        trustedPage = pageError == null && allowedVkLogin(url)
-                                        Log.d(vkAuthTag, "pageFinished host=${diagnosticHost(url)}")
-                                    }
-
-                                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                                        if (!request.isForMainFrame) return
-                                        Log.d(vkAuthTag, "loadError code=${error.errorCode}")
-                                        pageError = "Не удалось загрузить страницу входа VK"
-                                    }
-
-                                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                                        if (!request.isForMainFrame) return
-                                        Log.d(vkAuthTag, "httpError code=${response.statusCode}")
-                                        pageError = "Сервер входа VK вернул ошибку"
-                                    }
-
-                                    override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                                        trustedPage = false
-                                        handler.cancel()
-                                        pageError = "Ошибка проверки сертификата VK"
-                                    }
-                                }
-                                loadUrl(vkLogin)
-                            }
-                        }
-                    )
+                    TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
                 }
+                message?.let { Text(it) }
+                pageError?.let {
+                    Text(it)
+                    TextButton(onClick = {
+                        pageError = null
+                        val browser = view
+                        if (browser?.url?.let(::allowedVkLogin) == true) browser.reload()
+                        else browser?.loadUrl(vkLogin)
+                    }) { Text("Повторить") }
+                }
+                AndroidView(
+                    modifier = Modifier.weight(1f).fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            setBackgroundColor(android.graphics.Color.WHITE)
+                            view = this
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            settings.databaseEnabled = true
+                            settings.loadsImagesAutomatically = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.javaScriptCanOpenWindowsAutomatically = true
+                            settings.setSupportMultipleWindows(false)
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.userAgentString = vkBrowserUserAgent(settings.userAgentString)
+                            jar.setAcceptCookie(true)
+                            jar.setAcceptThirdPartyCookies(this, true)
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                                    request.url.scheme?.lowercase() !in setOf("http", "https")
+
+                                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                                    trustedPage = false
+                                    pageError = null
+                                    Log.d(vkAuthTag, "pageStarted host=${diagnosticHost(url)}")
+                                }
+
+                                override fun onPageFinished(view: WebView, url: String) {
+                                    trustedPage = pageError == null && allowedVkLogin(url)
+                                    Log.d(vkAuthTag, "pageFinished host=${diagnosticHost(url)}")
+                                }
+
+                                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                                    if (!request.isForMainFrame) return
+                                    Log.d(vkAuthTag, "loadError code=${error.errorCode}")
+                                    pageError = "Не удалось загрузить страницу входа VK"
+                                }
+
+                                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                                    if (!request.isForMainFrame) return
+                                    Log.d(vkAuthTag, "httpError code=${response.statusCode}")
+                                    pageError = "Сервер входа VK вернул ошибку"
+                                }
+
+                                override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                                    trustedPage = false
+                                    handler.cancel()
+                                    pageError = "Ошибка проверки сертификата VK"
+                                }
+                            }
+                            loadUrl(vkLogin)
+                        }
+                    }
+                )
             }
         }
         return
