@@ -40,6 +40,13 @@ class FreeTurnProfileTest {
         PersistentKeepalive = 25
     """.trimIndent()
 
+    @Test fun vkDeepLinkTargetsOnlyTheOfficialApp() {
+        assertTrue(com.onetapvpn.ui.isVkAppLink("vk", "com.vkontakte.android"))
+        assertTrue(com.onetapvpn.ui.isVkAppLink("vkauthorize", null))
+        assertFalse(com.onetapvpn.ui.isVkAppLink("vk", "example.app"))
+        assertFalse(com.onetapvpn.ui.isVkAppLink("https", "com.vkontakte.android"))
+    }
+
     @Test fun vkBrowserUserAgentRetainsTheInstalledChromeVersion() {
         val chrome = "Mozilla/5.0 (Linux; Android 16; Test) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36"
         val embedded = chrome.replace("Test)", "Test; wv)").replace(" Chrome/", " Version/4.0 Chrome/")

@@ -1,6 +1,7 @@
 package com.onetapvpn.ui
 
 import android.net.http.SslError
+import android.content.Intent
 import android.util.Log
 import android.view.ViewGroup
 import android.view.Window
@@ -39,7 +40,10 @@ import com.onetapvpn.BuildConfig
 import com.onetapvpn.engine.FreeTurnVkSession
 import java.net.URI
 
-private const val vkLogin = "https://m.vk.com/"
+private const val vkLogin = "https://id.vk.ru/account/"
+private const val vkMobileFallback = "https://m.vk.com/"
+private const val vkPackage = "com.vkontakte.android"
+private val vkAppSchemes = setOf("vk", "vkauthorize")
 private val vkCookieHosts = listOf(
     "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "m.vk.ru", "id.vk.ru",
     "login.vk.com", "login.vk.ru", "oauth.vk.com"
@@ -57,6 +61,26 @@ private const val vkAuthTag = "VkAuthWebView"
 
 internal fun vkBrowserUserAgent(default: String): String =
     default.replace("; wv", "").replace(Regex(""" Version/4\.0(?= |$)"""), "")
+
+internal fun isVkAppLink(scheme: String?, packageName: String?): Boolean =
+    scheme?.lowercase() in vkAppSchemes && (packageName == null || packageName == vkPackage)
+
+private fun openVkApp(view: WebView, request: WebResourceRequest) {
+    val parsed = if (request.url.scheme.equals("intent", true)) {
+        runCatching { Intent.parseUri(request.url.toString(), Intent.URI_INTENT_SCHEME) }.getOrNull()
+    } else Intent(Intent.ACTION_VIEW, request.url)
+    val fallback = parsed?.getStringExtra("browser_fallback_url")?.takeIf(::allowedVkLogin)
+    val data = parsed?.data
+    val opened = data != null && isVkAppLink(data.scheme, parsed.`package`) &&
+        parsed.component?.packageName.let { it == null || it == vkPackage } &&
+        runCatching {
+            view.context.startActivity(Intent(Intent.ACTION_VIEW, data)
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .setPackage(vkPackage))
+        }.isSuccess
+    if (!opened) view.loadUrl(fallback ?: vkMobileFallback)
+}
 
 private fun diagnosticHost(url: String): String =
     android.net.Uri.parse(url).host?.lowercase()?.takeIf { it in vkLoginHosts } ?: "<other>"
@@ -142,6 +166,9 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                     TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
                 }
                 TextButton(enabled = !clearing, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
+                TextButton(enabled = !clearing, onClick = { view?.loadUrl(vkMobileFallback) }) {
+                    Text("Открыть мобильный VK")
+                }
                 message?.let { Text(it) }
                 pageError?.let {
                     Text(it)
@@ -179,8 +206,17 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                             webViewClient = object : WebViewClient() {
                                 private var mainDocument: String? = null
 
-                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                                    request.url.scheme?.lowercase() !in setOf("http", "https")
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    val scheme = request.url.scheme?.lowercase()
+                                    if (scheme == "https") return false
+                                    if (scheme == "intent" || scheme in vkAppSchemes) {
+                                        if (request.isForMainFrame && request.hasGesture() &&
+                                            view.url?.let(::allowedVkLogin) == true) {
+                                            openVkApp(view, request)
+                                        }
+                                    }
+                                    return request.url.toString() != "about:blank"
+                                }
 
                                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                                     mainDocument = url.substringBefore('#')
