@@ -65,9 +65,6 @@ internal fun allowedVkLogin(url: String): Boolean = runCatching {
 
 private const val vkAuthTag = "VkAuthWebView"
 
-internal fun vkBrowserUserAgent(default: String): String =
-    default.replace("; wv", "").replace(Regex(""" Version/4\.0(?= |$)"""), "")
-
 internal fun isVkAppLink(scheme: String?, packageName: String?): Boolean =
     scheme?.lowercase() in vkAppSchemes && (packageName == null || packageName == vkPackage)
 
@@ -139,7 +136,10 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
             jar.flush()
             val cookies = vkCookieHosts.mapNotNull { jar.getCookie("https://$it/") }
             FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty())
-        } else FreeTurnVkSession.parse(input)
+        } else FreeTurnVkSession.parse(input)?.let {
+            if (it.userAgent.isNotBlank()) it
+            else FreeTurnVkSession.Session(it.cookies, android.webkit.WebSettings.getDefaultUserAgent(context))
+        }
         input = ""
         if (data == null) {
             message = "Завершите вход в VK или проверьте формат cookies"
@@ -234,7 +234,6 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                             settings.javaScriptCanOpenWindowsAutomatically = true
                             settings.setSupportMultipleWindows(false)
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.userAgentString = vkBrowserUserAgent(settings.userAgentString)
                             jar.setAcceptCookie(true)
                             jar.setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {

@@ -21,9 +21,7 @@ internal object VkSessionVerification {
             connection.setRequestProperty("Accept", "*/*")
             connection.setRequestProperty("Origin", "https://vk.ru")
             connection.setRequestProperty("Referer", "https://vk.ru/")
-            val userAgent = session.userAgent.ifBlank {
-                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Mobile Safari/537.36"
-            }
+            val userAgent = session.userAgent
             connection.setRequestProperty("User-Agent", userAgent)
             connection.setRequestProperty("Cookie", session.cookies)
             connection.outputStream.use { it.write("version=1&app_id=6287487".toByteArray()) }

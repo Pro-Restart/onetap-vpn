@@ -2,6 +2,8 @@ package com.onetapvpn.engine
 
 import android.content.Context
 import android.util.AtomicFile
+import android.util.Log
+import com.onetapvpn.BuildConfig
 import com.freeturn.core.mobile.Mobile
 import java.io.File
 import java.io.RandomAccessFile
@@ -65,22 +67,39 @@ internal object FreeTurnVkSession {
     private var sdkInitialized = false
 
     fun save(context: Context, session: Session): Boolean = edit(context) {
+        diagnostic("save: initializing SDK state directory")
         val stateDir = sdkDirectory(context)
         Mobile.setLogBuffer(false)
         Mobile.setStateDir(stateDir.absolutePath)
         sdkInitialized = true
         try {
-            val sdkFile = stateDir.resolve("vk_session.json")
-            check(!sdkFile.exists() || sdkFile.delete())
-            Mobile.setVKSession(session.cookies, session.userAgent)
-            check(Mobile.hasVKSession())
-            check(sdkFile.isFile)
+            diagnostic("setVKSession cookieKeys=${diagnosticCookieKeys(session.cookies)}")
+            try {
+                Mobile.setVKSession(session.cookies, session.userAgent)
+            } catch (failure: Exception) {
+                val safeMessage = failure.message?.takeIf { it == "vk: empty or invalid cookies" }
+                diagnostic("setVKSession failed: ${safeMessage ?: failure.javaClass.simpleName}")
+                throw failure
+            }
+            diagnostic("setVKSession success")
+            val hasSession = Mobile.hasVKSession()
+            diagnostic("hasVKSession=$hasSession")
+            check(hasSession)
             writeVerifiedSession(context, session)
+            diagnostic("verified session backup saved")
         } catch (_: Exception) {
             runCatching { Mobile.clearVKSession() }
             runCatching { stateDir.deleteRecursively() }
             error("VK session rejected")
         }
+    }
+
+    internal fun diagnosticCookieKeys(header: String): String =
+        header.split(';').map { it.substringBefore('=').trim() }.distinct()
+            .joinToString(",") { if (it in sessionCookieNames) it else "<other>" }
+
+    private fun diagnostic(message: String) {
+        if (BuildConfig.DEBUG) Log.d("VkSessionManager", message)
     }
 
     private fun writeVerifiedSession(context: Context, session: Session) {
@@ -108,11 +127,19 @@ internal object FreeTurnVkSession {
     private fun edit(context: Context, operation: () -> Unit): Boolean = try {
         lockFile(context).use { file ->
             val lock = file.channel.tryLock()
-            if (lock == null) false else lock.use { operation(); true }
+            if (lock == null) {
+                diagnostic("session storage busy")
+                false
+            } else lock.use {
+                operation()
+                true
+            }
         }
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
+        diagnostic("session operation failed: ${failure.javaClass.simpleName}")
         false
-    } catch (_: LinkageError) {
+    } catch (failure: LinkageError) {
+        diagnostic("SDK unavailable: ${failure.javaClass.simpleName}")
         false
     }
 
@@ -132,8 +159,12 @@ internal object FreeTurnVkSession {
         }
     }
 
-    private fun sdkDirectory(context: Context): File = directory(context).resolve("sdk").canonicalFile.also {
-        check(it.parentFile == directory(context).absoluteFile)
+    private fun sdkDirectory(context: Context): File {
+        val root = context.noBackupFilesDir.canonicalFile
+        val directory = directory(context).canonicalFile
+        val sdk = directory.resolve("sdk").canonicalFile
+        check(directory.parentFile == root && sdk.parentFile == directory)
+        return sdk
     }
 
     private val sessionCookieNames = setOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")

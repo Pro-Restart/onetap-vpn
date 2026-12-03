@@ -47,11 +47,11 @@ class FreeTurnProfileTest {
         assertFalse(com.onetapvpn.ui.isVkAppLink("https", "com.vkontakte.android"))
     }
 
-    @Test fun vkBrowserUserAgentRetainsTheInstalledChromeVersion() {
-        val chrome = "Mozilla/5.0 (Linux; Android 16; Test) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36"
-        val embedded = chrome.replace("Test)", "Test; wv)").replace(" Chrome/", " Version/4.0 Chrome/")
-        assertEquals(chrome, com.onetapvpn.ui.vkBrowserUserAgent(embedded))
-        assertEquals(chrome, com.onetapvpn.ui.vkBrowserUserAgent(chrome))
+    @Test fun vkCookieDiagnosticNeverIncludesValuesOrUnknownKeys() {
+        assertEquals(
+            "remixsid,<other>,remixat",
+            FreeTurnVkSession.diagnosticCookieKeys("remixsid=synthetic; unknown-secret=value; remixat=test")
+        )
     }
 
     @Test fun vkLoginAllowsOnlyKnownHttpsOrigins() {
