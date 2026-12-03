@@ -153,6 +153,35 @@ class SessionControllerTest {
     }
 
     @Test
+    fun profileSwitchWaitsForReleaseAndRejectsAnOldNotificationAction() = runTest {
+        val released = CompletableDeferred<StopResult>()
+        val first = FakeSession(onStop = { released.await() })
+        val second = FakeSession()
+        val stale = FakeSession()
+        val controller = SessionController(backgroundScope, prepare = {
+            when (it.label) {
+                "first" -> first
+                "second" -> second
+                else -> stale
+            }
+        })
+        val owner = controller.attach()
+        controller.connect(owner, profile("first"))
+        runCurrent()
+        controller.connect(owner, profile("second"))
+        runCurrent()
+        assertEquals(1, first.stops)
+        assertEquals(0, second.starts)
+        released.complete(StopResult.RELEASED)
+        runCurrent()
+        assertEquals(1, second.starts)
+        controller.connect(owner, profile("stale"), expectedAttempt = first.attemptId)
+        runCurrent()
+        assertEquals(0, stale.starts)
+        assertEquals("second", owner.state.value.label)
+    }
+
+    @Test
     fun ignoresConnectedFromPreviousAttempt() = runTest {
         val first = FakeSession()
         val second = FakeSession(onStart = { awaitCancellation() })

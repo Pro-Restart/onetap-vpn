@@ -5,8 +5,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.ComponentName
+import android.service.quicksettings.TileService
+import com.onetapvpn.ui.ProcessProfileCatalog
+import com.onetapvpn.profiles.nextAvailableProfile
 import android.content.Intent
 import android.net.VpnService
+import android.net.TrafficStats
+import android.os.Process
+import com.onetapvpn.ui.TrafficSample
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -37,6 +44,8 @@ class AppVpnService : VpnService() {
         private const val EXTRA_LABEL = "label"
         private const val EXTRA_FREETURN_TICKET = "freeturn_ticket"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
+        private const val ACTION_NEXT = "com.onetapvpn.action.NEXT"
+        private const val EXTRA_CATALOG_ID = "catalog_id"
         private const val EXTRA_ATTEMPT = "vpn_attempt"
         private val processToken = UUID.randomUUID().toString()
         private var processController: SessionController? = null
@@ -52,6 +61,7 @@ class AppVpnService : VpnService() {
         fun start(context: Context, profile: ServerProfile) {
             val ticket = if (profile.engine == Engine.FREETURN) freeTurnTickets.issue(profile) else null
             val intent = Intent(context, AppVpnService::class.java).apply {
+                putExtra(EXTRA_CATALOG_ID, profile.catalogId?.toString())
                 if (ticket == null) {
                     putExtra(EXTRA_ENGINE, profile.engine.name)
                     putExtra(EXTRA_LINK, profile.rawLink)
@@ -71,18 +81,23 @@ class AppVpnService : VpnService() {
             }
         }
 
+        @Volatile private var baseline: Pair<Long, TrafficSample>? = null
+
+        internal fun trafficBaseline(attemptId: Long): TrafficSample? =
+            baseline?.takeIf { it.first == attemptId }?.second
+
         internal fun states(context: Context) = controller(context).state
 
-        private fun disconnectIntent(context: Context, attemptId: Long) =
+        private fun attemptIntent(context: Context, attemptId: Long, command: String = ACTION_DISCONNECT) =
             Intent(context, AppVpnService::class.java).apply {
-                action = ACTION_DISCONNECT
+                action = command
                 data = Uri.Builder().scheme("onetap").authority(processToken)
                     .appendPath(attemptId.toString()).build()
                 putExtra(EXTRA_ATTEMPT, attemptId)
             }
 
         internal fun stop(context: Context, attemptId: Long) {
-            context.startService(disconnectIntent(context, attemptId))
+            context.startService(attemptIntent(context, attemptId))
         }
 
     }
@@ -101,7 +116,13 @@ class AppVpnService : VpnService() {
             }
 
             override fun showState(state: SessionState) {
+                val attempt = state.attemptId
+                if (attempt != null && baseline?.first != attempt && state.canDisconnect) {
+                    baseline = attempt to TrafficSample(SystemClock.elapsedRealtime(),
+                        TrafficStats.getUidRxBytes(Process.myUid()), TrafficStats.getUidTxBytes(Process.myUid()))
+                }
                 updateNotification(state)
+                TileService.requestListeningState(this@AppVpnService, ComponentName(this@AppVpnService, OneTapVpnTileService::class.java))
             }
 
             override fun reportFailure(message: String) {
@@ -110,6 +131,7 @@ class AppVpnService : VpnService() {
 
             override fun removeForeground() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                TileService.requestListeningState(this@AppVpnService, ComponentName(this@AppVpnService, OneTapVpnTileService::class.java))
             }
 
             override fun stopService(startId: Int) {
@@ -125,6 +147,21 @@ class AppVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_NEXT) {
+            val state = states(this).value
+            if (intent.data?.authority == processToken && state.canDisconnect &&
+                state.attemptId == intent.getLongExtra(EXTRA_ATTEMPT, -1)) {
+                val catalog = ProcessProfileCatalog.get(application)
+                var profile: ServerProfile? = null
+                val next = nextAvailableProfile(catalog.profiles, state.catalogId ?: catalog.selected?.id) { entry ->
+                    profile = entry.backgroundProfile(this, catalog.freeTurnMode)
+                    profile != null
+                }
+                if (next != null && binding.start(startId, state.attemptId) { profile }) catalog.select(next.id)
+            } else if (!state.canDisconnect) binding.stopAttempt(startId, null)
+            return START_NOT_STICKY
+        }
+
         binding.start(startId) {
             val ticket = intent?.getStringExtra(EXTRA_FREETURN_TICKET)
             if (ticket != null) {
@@ -135,7 +172,9 @@ class AppVpnService : VpnService() {
                     intent?.getStringExtra(EXTRA_ENGINE),
                     intent?.getStringExtra(EXTRA_LINK),
                     intent?.getStringExtra(EXTRA_LABEL)
-                )?.takeUnless { it.engine == Engine.FREETURN }
+                )?.takeUnless { it.engine == Engine.FREETURN }?.copy(
+                    catalogId = intent?.getStringExtra(EXTRA_CATALOG_ID)?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+                )
             }
         }
         return START_NOT_STICKY
@@ -176,9 +215,14 @@ class AppVpnService : VpnService() {
             .apply {
                 if (attemptId != null) {
                     val stop = PendingIntent.getService(
-                        this@AppVpnService, 0, disconnectIntent(this@AppVpnService, attemptId),
+                        this@AppVpnService, 0, attemptIntent(this@AppVpnService, attemptId),
                         PendingIntent.FLAG_IMMUTABLE
                     )
+                    val next = PendingIntent.getService(
+                        this@AppVpnService, 0, attemptIntent(this@AppVpnService, attemptId, ACTION_NEXT),
+                        PendingIntent.FLAG_IMMUTABLE
+                    )
+                    addAction(android.R.drawable.ic_media_next, "Сменить", next)
                     addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отключить", stop)
                 }
             }
@@ -187,7 +231,8 @@ class AppVpnService : VpnService() {
 
     private fun updateNotification(state: SessionState) {
         val manager = getSystemService(NotificationManager::class.java)
-        val notification = buildNotification(state.displayText(), state.attemptId.takeIf { state.canDisconnect })
+        val text = listOfNotNull(state.displayText(), state.label).joinToString(" · ")
+        val notification = buildNotification(text, state.attemptId.takeIf { state.canDisconnect })
         try {
             manager?.notify(NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {

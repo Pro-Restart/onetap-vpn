@@ -23,7 +23,8 @@ internal data class SessionState(
     val attemptId: Long? = null,
     val label: String? = null,
     val failure: SessionProblem? = null,
-    val engine: Engine? = null
+    val engine: Engine? = null,
+    val catalogId: java.util.UUID? = null
 ) {
     val error get() = failure?.message
     val canDisconnect get() = attemptId != null && phase in setOf(
@@ -78,7 +79,7 @@ internal class SessionController(
         internal val stopResult = CompletableDeferred<StopResult>()
     }
 
-    private class Request(val owner: Owner, val label: String, val engine: Engine) {
+    private class Request(val owner: Owner, val label: String, val engine: Engine, val catalogId: java.util.UUID?) {
         var job: Job? = null
     }
 
@@ -123,15 +124,16 @@ internal class SessionController(
 
     fun isLatest(owner: Owner): Boolean = latestOwner.get() === owner
 
-    fun connect(owner: Owner, profile: ServerProfile) = enqueue {
+    fun connect(owner: Owner, profile: ServerProfile, expectedAttempt: Long? = null) = enqueue {
         if (this.owner !== owner) return@enqueue
         val attempt = active
+        if (expectedAttempt != null && (attempt?.id != expectedAttempt || attempt.stopping)) return@enqueue
         if (attempt?.stopResult != null) {
             publish(owner, SessionState(SessionPhase.ERROR, failure = STOP_UNCONFIRMED))
             return@enqueue
         }
         pending?.job?.cancel()
-        val request = Request(owner, profile.label, profile.engine)
+        val request = Request(owner, profile.label, profile.engine, profile.catalogId)
         pending = request
         request.job = scope.launch {
             try {
@@ -316,7 +318,7 @@ internal class SessionController(
 
     private fun show(attempt: Attempt, phase: SessionPhase, error: SessionProblem? = null) {
         publish(attempt.owner, SessionState(
-            phase, attempt.id, attempt.candidate.request.label, error, attempt.candidate.request.engine
+            phase, attempt.id, attempt.candidate.request.label, error, attempt.candidate.request.engine, attempt.candidate.request.catalogId
         ))
     }
 

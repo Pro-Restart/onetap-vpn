@@ -34,7 +34,7 @@ internal class VpnServiceBinding(
         }
     }
 
-    fun start(id: Int, readProfile: () -> ServerProfile?): Boolean {
+    fun start(id: Int, expectedAttempt: Long? = null, readProfile: () -> ServerProfile?): Boolean {
         startId = id
         if (closing || !canUpdateService()) return false
         try {
@@ -47,7 +47,7 @@ internal class VpnServiceBinding(
                 actions.startForeground()
                 foreground = true
             }
-            controller.connect(owner, profile)
+            controller.connect(owner, profile, expectedAttempt)
             return true
         } catch (e: Exception) {
             controller.reportCommandFailure(owner, (e as? SessionFailure)?.problem

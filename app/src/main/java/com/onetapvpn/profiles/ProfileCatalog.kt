@@ -32,3 +32,16 @@ internal data class ProfileCatalog(
         }
     }
 }
+
+internal fun nextAvailableProfile(
+    entries: List<CatalogProfile>,
+    current: UUID?,
+    available: (CatalogProfile) -> Boolean
+): CatalogProfile? {
+    val index = entries.indexOfFirst { it.id == current }
+    return (entries.drop(index + 1).asSequence() + entries.take(index.coerceAtLeast(0)).asSequence())
+        .firstOrNull(available)
+}
+
+internal fun shouldSwitchProfile(active: Boolean, current: UUID?, previous: UUID?, selected: UUID): Boolean =
+    active && selected != current && (current != null || selected != previous)

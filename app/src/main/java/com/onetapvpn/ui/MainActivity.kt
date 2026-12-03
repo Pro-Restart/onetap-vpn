@@ -1,6 +1,19 @@
 package com.onetapvpn.ui
 
 import android.Manifest
+import android.net.TrafficStats
+import android.os.Process
+import android.os.SystemClock
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Crossfade
+import androidx.compose.ui.graphics.Color
+import com.onetapvpn.engine.SessionPhase
+import com.onetapvpn.profiles.shouldSwitchProfile
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -47,6 +60,29 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        private const val EXTRA_TILE_REQUEST = "com.onetapvpn.extra.TILE_REQUEST"
+        private val tileRequestToken = UUID.randomUUID().toString()
+
+        internal fun tileConnectIntent(context: android.content.Context): Intent =
+            Intent(context, MainActivity::class.java)
+                .putExtra(EXTRA_TILE_REQUEST, tileRequestToken)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
+        private fun consumeTileRequest(intent: Intent): Boolean {
+            val matches = intent.getStringExtra(EXTRA_TILE_REQUEST) == tileRequestToken
+            intent.removeExtra(EXTRA_TILE_REQUEST)
+            return matches
+        }
+    }
+
+    private var connectFromTile by mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        connectFromTile = consumeTileRequest(intent)
+    }
+
     private val model by lazy { ViewModelProvider(this)[ConnectionViewModel::class.java] }
     private val screen get() = model.screen
     private val pendingVpn get() = model.vpnPermission
@@ -79,11 +115,58 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        connectFromTile = savedInstanceState == null && consumeTileRequest(intent)
         AppUpdateJob.schedule(applicationContext)
         setContent {
             val current by produceState(session.value, session) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     session.collect { value = it }
+                }
+            }
+            LaunchedEffect(connectFromTile, screen.loadingCatalog) {
+                if (connectFromTile && !screen.loadingCatalog) {
+                    connectFromTile = false
+                    if (!session.value.canDisconnect) requestConnect()
+                }
+            }
+            var latencies by remember(screen.profiles) { mutableStateOf<Map<UUID, Long?>>(emptyMap()) }
+            var refresh by remember { mutableIntStateOf(0) }
+            var measuring by remember { mutableStateOf(false) }
+            val entries = screen.profiles
+            LaunchedEffect(refresh, entries) {
+                latencies = emptyMap()
+                if (refresh == 0) return@LaunchedEffect
+                measuring = true
+                try {
+                    val network = physicalNetwork(applicationContext)
+                    if (network != null) {
+                        val slots = Semaphore(4)
+                        val results = withContext(Dispatchers.IO) {
+                            entries.map { entry ->
+                                async { slots.withPermit { entry.id to measureProfileLatency(network, entry.profile) } }
+                            }.awaitAll().toMap()
+                        }
+                        if (physicalNetwork(applicationContext) == network) latencies = results
+                    }
+                } finally {
+                    measuring = false
+                }
+            }
+            val traffic by produceState<TrafficDisplay?>(null, current.attemptId, current.canDisconnect) {
+                value = null
+                if (!current.canDisconnect) return@produceState
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    fun sample() = TrafficSample(SystemClock.elapsedRealtime(),
+                        TrafficStats.getUidRxBytes(Process.myUid()), TrafficStats.getUidTxBytes(Process.myUid()))
+                    var baseline = current.attemptId?.let(AppVpnService::trafficBaseline) ?: sample()
+                    var previous = sample()
+                    while (true) {
+                        delay(1_000)
+                        val now = sample()
+                        value = trafficDelta(baseline, previous, now)
+                        if (value == null) baseline = now
+                        previous = now
+                    }
                 }
             }
             val update = produceState(updates.visible()) {
@@ -126,25 +209,40 @@ class MainActivity : ComponentActivity() {
                         loadingCatalog = screen.loadingCatalog,
                         canChangeCatalog = screen.canChangeCatalog,
                         vpnStatus = current.displayText(),
-                        onDisconnect = current.attemptId?.takeIf { current.canDisconnect }?.let { id ->
-                            { AppVpnService.stop(this, id) }
-                        },
+                        phase = current.phase,
+                        canDisconnect = current.canDisconnect,
+                        traffic = traffic,
+                        latencies = latencies,
+                        measuring = measuring,
+                        onRefreshLatency = { refresh++ },
                         onPickFile = { filePicker.launch("*/*") },
                         onPickSubscription = { subscriptionDialog = true },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
-                        onSelectProfile = screen::select,
+                        onSelectProfile = { id ->
+                            val previous = screen.selected?.id
+                            if (!pendingVpn.awaitingPermission && session.value.phase != SessionPhase.DISCONNECTING) {
+                                screen.select(id)
+                                val active = session.value
+                                if (screen.selected?.id == id &&
+                                    shouldSwitchProfile(active.canDisconnect, active.catalogId, previous, id)) requestConnect()
+                            }
+                        },
                         onClearCatalog = if (screen.canClearCatalog) {
                             {
                                 relayDraft = null
                                 screen.clearCatalog()
                             }
                         } else null,
-                        onConnectClick = { requestConnect() },
+                        onConnectClick = {
+                            val active = session.value
+                            if (active.canDisconnect) active.attemptId?.let { AppVpnService.stop(this, it) }
+                            else if (active.phase != SessionPhase.DISCONNECTING) requestConnect()
+                        },
                         onOpenVk = { vkAuth = true },
-                        freeTurnMode = model.freeTurnMode,
+                        freeTurnMode = screen.freeTurnMode,
                         onFreeTurnMode = { mode ->
-                            if (model.freeTurnMode != mode && !pendingVpn.awaitingPermission) {
-                                model.freeTurnMode = mode
+                            if (screen.freeTurnMode != mode && !pendingVpn.awaitingPermission) {
+                                screen.freeTurnMode = mode
                                 if (current.engine == Engine.FREETURN && current.canDisconnect) requestConnect()
                             }
                         }
@@ -197,7 +295,7 @@ class MainActivity : ComponentActivity() {
         var profile = entry.profile
 
         if (profile.engine == Engine.FREETURN) {
-            when (val imported = FreeTurnLinkParser.parse(profile.rawLink, model.freeTurnMode)) {
+            when (val imported = FreeTurnLinkParser.parse(profile.rawLink, screen.freeTurnMode)) {
                 is FreeTurnImport.RelayDraft -> {
                     relayDraft = RelayDraftSelection(entry, imported)
                     return
@@ -217,7 +315,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        requestNotifications(profile)
+        requestNotifications(profile.copy(catalogId = entry.id))
     }
 
     private fun requestNotifications(profile: ServerProfile) {
@@ -273,7 +371,12 @@ private fun MainScreen(
     freeTurnMode: FreeTurnMode,
     onFreeTurnMode: (FreeTurnMode) -> Unit,
     vpnStatus: String? = null,
-    onDisconnect: (() -> Unit)? = null
+    phase: SessionPhase,
+    canDisconnect: Boolean,
+    traffic: TrafficDisplay?,
+    latencies: Map<UUID, Long?>,
+    measuring: Boolean,
+    onRefreshLatency: () -> Unit
 ) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -311,6 +414,11 @@ private fun MainScreen(
         Spacer(modifier = Modifier.height(16.dp))
 
         if (profiles.isNotEmpty()) {
+            TextButton(enabled = !measuring, onClick = onRefreshLatency) {
+                Text(if (measuring) "Измеряем задержку…" else "Обновить задержку")
+            }
+        }
+        if (profiles.isNotEmpty()) {
             Text("Выберите сервер:", fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.align(Alignment.Start))
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -318,7 +426,9 @@ private fun MainScreen(
                     ProfileRow(
                         profile = entry.profile,
                         isSelected = entry.id == selectedId,
-                        enabled = canChangeCatalog,
+                        enabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING,
+                        latency = latencies[entry.id],
+                        measured = latencies.containsKey(entry.id),
                         onClick = { onSelectProfile(entry.id) }
                     )
                 }
@@ -332,7 +442,10 @@ private fun MainScreen(
         Text(catalogMessage, modifier = Modifier.padding(vertical = 12.dp))
         storageMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
-        if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
+        if (canDisconnect) {
+            if (traffic == null) Text("Статистика трафика недоступна")
+            else Text("↓ ${traffic.down} КБ/с · ↑ ${traffic.up} КБ/с · ${(traffic.received + traffic.sent) / 1000} КБ за сессию (оценка приложения)")
+        }
 
         if (selectedProfile?.engine == Engine.FREETURN) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -348,15 +461,24 @@ private fun MainScreen(
         }
         TextButton(onClick = onOpenVk) { Text("Сессия VK для FreeTurn") }
 
+        val buttonLabel = when (phase) {
+            SessionPhase.CONNECTING -> "Подключение..."
+            SessionPhase.DISCONNECTING -> "Отключение..."
+            else -> if (canDisconnect) "Отключиться" else "Подключиться"
+        }
+        val buttonColor by animateColorAsState(
+            if (canDisconnect) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+            label = "vpnButtonColor"
+        )
         Button(
             onClick = onConnectClick,
-            enabled = selectedProfile != null && canChangeCatalog,
+            colors = ButtonDefaults.buttonColors(containerColor = buttonColor),
+            enabled = phase != SessionPhase.DISCONNECTING && (canDisconnect || (selectedProfile != null && canChangeCatalog)),
             modifier = Modifier.fillMaxWidth().height(64.dp)
         ) {
-            Text(
-                text = selectedProfile?.let { "Подключиться (${it.engine})" } ?: "Подключиться",
-                fontSize = 18.sp
-            )
+            Crossfade(targetState = buttonLabel, label = "vpnButtonLabel") { label ->
+                Text(label, fontSize = 18.sp)
+            }
         }
     }
 }
@@ -403,12 +525,26 @@ private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean
 }
 
 @Composable
-private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, latency: Long?, measured: Boolean, onClick: () -> Unit) {
     val bg = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
     Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), enabled = enabled, onClick = onClick) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(profile.label, fontWeight = FontWeight.Medium)
             Text(profile.engine.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (measured) {
+                val quality = when {
+                    latency == null -> "Недоступно"
+                    latency < 100 -> "Быстро"
+                    latency < 250 -> "Средне"
+                    else -> "Медленно"
+                }
+                val color = when (quality) {
+                    "Быстро" -> Color(0xFF218044)
+                    "Медленно" -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(latency?.let { "$it мс · $quality" } ?: quality, color = color)
+            }
         }
     }
 }

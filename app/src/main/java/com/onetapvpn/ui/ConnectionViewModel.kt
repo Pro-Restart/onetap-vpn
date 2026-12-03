@@ -35,10 +35,10 @@ import kotlin.coroutines.coroutineContext
 internal class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
     val screen = ProcessProfileCatalog.get(application)
     val vpnPermission = PendingVpnPermission()
-    var freeTurnMode by mutableStateOf(FreeTurnMode.RELAY)
+
 }
 
-private object ProcessProfileCatalog {
+internal object ProcessProfileCatalog {
     private var state: ConnectionScreenState? = null
 
     @Synchronized
@@ -67,6 +67,8 @@ internal class ConnectionScreenState(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val subscriptionImporter: SubscriptionImporter = SubscriptionImporter()
 ) {
+    var freeTurnMode by mutableStateOf(FreeTurnMode.RELAY)
+
     private var catalog by mutableStateOf(ProfileCatalog())
     val profiles get() = catalog.entries
     val selected get() = catalog.selected

@@ -22,5 +22,6 @@ enum class Engine {
 data class ServerProfile(
     val engine: Engine,
     val rawLink: String,
-    val label: String
+    val label: String,
+    val catalogId: java.util.UUID? = null
 )
