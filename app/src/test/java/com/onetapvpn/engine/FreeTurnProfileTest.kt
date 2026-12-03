@@ -40,6 +40,13 @@ class FreeTurnProfileTest {
         PersistentKeepalive = 25
     """.trimIndent()
 
+    @Test fun vkBrowserUserAgentRetainsTheInstalledChromeVersion() {
+        val chrome = "Mozilla/5.0 (Linux; Android 16; Test) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36"
+        val embedded = chrome.replace("Test)", "Test; wv)").replace(" Chrome/", " Version/4.0 Chrome/")
+        assertEquals(chrome, com.onetapvpn.ui.vkBrowserUserAgent(embedded))
+        assertEquals(chrome, com.onetapvpn.ui.vkBrowserUserAgent(chrome))
+    }
+
     @Test fun vkLoginAllowsOnlyKnownHttpsOrigins() {
         for (host in listOf("id.vk.ru", "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "login.vk.com", "oauth.vk.com")) {
             assertTrue(com.onetapvpn.ui.allowedVkLogin("https://$host/account/"))

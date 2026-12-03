@@ -1,6 +1,9 @@
 package com.onetapvpn.ui
 
 import android.net.http.SslError
+import android.util.Log
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
@@ -9,9 +12,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,8 +28,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.onetapvpn.engine.FreeTurnVkSession
 import java.net.URI
@@ -42,6 +47,14 @@ internal fun allowedVkLogin(url: String): Boolean = runCatching {
         uri.userInfo == null && uri.port in listOf(-1, 443)
 }.getOrDefault(false)
 
+private const val vkAuthTag = "VkAuthWebView"
+
+internal fun vkBrowserUserAgent(default: String): String =
+    default.replace("; wv", "").replace(Regex(""" Version/4\.0(?= |$)"""), "")
+
+private fun diagnosticHost(url: String): String =
+    android.net.Uri.parse(url).host?.lowercase()?.takeIf { it in vkLoginHosts } ?: "<other>"
+
 @Composable
 internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -52,6 +65,7 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var clearing by remember { mutableStateOf(false) }
     var trustedPage by remember { mutableStateOf(false) }
+    var pageError by remember { mutableStateOf<String?>(null) }
 
     fun clearBrowser(done: () -> Unit) {
         view?.stopLoading()
@@ -75,7 +89,9 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
         val data = if (web) {
             jar.flush()
             val cookies = vkCookieHosts.mapNotNull { jar.getCookie("https://$it/") }
-            FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty())
+            FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty()).also {
+                Log.d(vkAuthTag, "hasSessionCookie=${it != null}")
+            }
         } else FreeTurnVkSession.parse(input)
         input = ""
         message = when {
@@ -94,26 +110,36 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!clearing) finish() },
-        properties = DialogProperties(
-            dismissOnBackPress = !web,
-            dismissOnClickOutside = !web,
-            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn
-        ),
-        title = {
-            Column {
-                Text("Сессия VK для FreeTurn")
-                if (web) TextButton(enabled = !clearing && trustedPage, onClick = ::save) {
-                    Text("Сохранить сессию")
-                }
-            }
-        },
-        text = {
-            Column {
-                if (web) {
+    if (web) {
+        Dialog(
+            onDismissRequest = { if (!clearing) finish() },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false,
+                securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn
+            )
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row {
+                        TextButton(enabled = !clearing && trustedPage && pageError == null, onClick = ::save) {
+                            Text("Сохранить сессию")
+                        }
+                        TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
+                    }
+                    message?.let { Text(it) }
+                    pageError?.let {
+                        Text(it)
+                        TextButton(onClick = {
+                            pageError = null
+                            val browser = view
+                            if (browser?.url?.let(::allowedVkLogin) == true) browser.reload()
+                            else browser?.loadUrl(vkLogin)
+                        }) { Text("Повторить") }
+                    }
                     AndroidView(
-                        modifier = Modifier.height(380.dp),
+                        modifier = Modifier.weight(1f).fillMaxSize(),
                         factory = { ctx ->
                             WebView(ctx).apply {
                                 view = this
@@ -121,46 +147,78 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
                                 settings.domStorageEnabled = true
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.databaseEnabled = true
+                                settings.loadsImagesAutomatically = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.javaScriptCanOpenWindowsAutomatically = true
+                                settings.setSupportMultipleWindows(false)
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                settings.userAgentString = vkBrowserUserAgent(settings.userAgentString)
+                                jar.setAcceptCookie(true)
                                 jar.setAcceptThirdPartyCookies(this, true)
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                                        !allowedVkLogin(request.url.toString())
+                                        request.url.scheme?.lowercase() !in setOf("http", "https")
 
                                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                                         trustedPage = false
-                                        if (!allowedVkLogin(url)) view.stopLoading()
+                                        pageError = null
+                                        Log.d(vkAuthTag, "pageStarted host=${diagnosticHost(url)}")
                                     }
 
                                     override fun onPageFinished(view: WebView, url: String) {
-                                        trustedPage = allowedVkLogin(url)
+                                        trustedPage = pageError == null && allowedVkLogin(url)
+                                        Log.d(vkAuthTag, "pageFinished host=${diagnosticHost(url)}")
+                                    }
+
+                                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                                        if (!request.isForMainFrame) return
+                                        Log.d(vkAuthTag, "loadError code=${error.errorCode}")
+                                        pageError = "Не удалось загрузить страницу входа VK"
+                                    }
+
+                                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                                        if (!request.isForMainFrame) return
+                                        Log.d(vkAuthTag, "httpError code=${response.statusCode}")
+                                        pageError = "Сервер входа VK вернул ошибку"
                                     }
 
                                     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                                         trustedPage = false
                                         handler.cancel()
-                                        message = "Ошибка проверки сертификата VK"
+                                        pageError = "Ошибка проверки сертификата VK"
                                     }
                                 }
                                 loadUrl(vkLogin)
                             }
                         }
                     )
-                } else {
-                    TextButton(enabled = !clearing, onClick = { clearBrowser { web = true } }) { Text("Войти в VK") }
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = { if (it.length <= 16_384) input = it },
-                        label = { Text("Импорт cookies") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true
-                    )
                 }
+            }
+        }
+        return
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!clearing) finish() },
+        properties = DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+        title = { Text("Сессия VK для FreeTurn") },
+        text = {
+            Column {
+                TextButton(enabled = !clearing, onClick = { clearBrowser { web = true } }) { Text("Войти в VK") }
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { if (it.length <= 16_384) input = it },
+                    label = { Text("Импорт cookies") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
                 message?.let { Text(it) }
             }
         },
         confirmButton = {
-            if (!web) TextButton(enabled = !clearing, onClick = ::save) { Text("Сохранить сессию") }
+            TextButton(enabled = !clearing, onClick = ::save) { Text("Сохранить сессию") }
         },
         dismissButton = {
             TextButton(enabled = !clearing, onClick = {
