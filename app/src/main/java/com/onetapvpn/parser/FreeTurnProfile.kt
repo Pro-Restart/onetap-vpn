@@ -143,7 +143,6 @@ internal object FreeTurnLinkParser {
         } else if (key == null || !(hexKey.matches(key) || isWgKey(key))) {
             invalid(FreeTurnImportError.VALUE)
         }
-        json.flag("mcap")
         json.text("name")
         if (mode == FreeTurnMode.RELAY && (call == null || tunnel == null)) {
             return FreeTurnImport.RelayDraft(json, needsCall = call == null, needsTunnel = tunnel == null)
@@ -162,9 +161,6 @@ internal object FreeTurnLinkParser {
                 if (call != null) putJsonArray("links") { add(call) }
                 streamsPerCred?.let { put("streamsPerCred", it) }
                 put("platform", "mobile")
-                put("manualCaptcha", true)
-                put("autoCaptcha", false)
-                put("advancedCaptcha", false)
             }
             putJsonObject("dns") {
                 dnsMode?.let { put("mode", it) }

@@ -40,6 +40,24 @@ class FreeTurnProfileTest {
         PersistentKeepalive = 25
     """.trimIndent()
 
+    @Test fun vkLoginAllowsOnlyKnownHttpsOrigins() {
+        assertTrue(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("http://id.vk.ru/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru.example.com/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru@example.com/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru:8080/account/"))
+    }
+
+    @Test fun vkSessionImportRequiresAValidCookieHeader() {
+        val accepted = FreeTurnVkSession.parse("remixsid=synthetic; theme=dark", "example-agent")
+        assertEquals("remixsid=synthetic; theme=dark", accepted?.cookies)
+        assertEquals("example-agent", accepted?.userAgent)
+        assertNull(FreeTurnVkSession.parse("theme=dark", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=; theme=dark", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=synthetic\r\nInvalid-Header: value", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=synthetic; bad name=value", ""))
+    }
+
     @Test fun `direct profile maps routes tunnel and dns without opening a host`() {
         val profile = parse(link("peer" to "[2001:db8::10]:65535", "dns" to "plain", "dnss" to "192.0.2.53, 2001:db8::53"))
         val json = Json.parseToJsonElement(profile.coreConfig).jsonObject
@@ -51,16 +69,16 @@ class FreeTurnProfileTest {
         assertFalse(json.getValue("vk").jsonObject.containsKey("links"))
     }
 
-    @Test fun `relay sends only the join code and uses manual verification`() {
+    @Test fun `relay sends only the join code and ignores legacy captcha settings`() {
         val profile = parse(link("provider" to "vk", "vk" to "https://example.com/call/join/test_code?value=synthetic", "transport" to "tcp",
-            "wg" to tunnel.replace("MTU = 1400", "MTU = 1400\nJc = 3")))
+            "mcap" to true, "wg" to tunnel.replace("MTU = 1400", "MTU = 1400\nJc = 3")))
         val json = Json.parseToJsonElement(profile.coreConfig).jsonObject
         val vk = json.getValue("vk").jsonObject
         assertEquals(FreeTurnMode.RELAY, profile.mode)
         assertEquals(JsonPrimitive("awg"), json.getValue("tunnel").jsonObject["mode"])
         assertEquals(listOf(JsonPrimitive("test_code")), vk.getValue("links").jsonArray)
-        assertEquals(JsonPrimitive(true), vk["manualCaptcha"])
-        assertEquals(JsonPrimitive(false), vk["autoCaptcha"])
+        assertNull(vk["manualCaptcha"])
+        assertNull(vk["autoCaptcha"])
         assertFalse(profile.coreConfig.contains("example.com/call/"))
     }
 

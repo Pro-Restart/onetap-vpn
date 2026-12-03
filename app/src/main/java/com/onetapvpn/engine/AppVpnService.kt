@@ -23,7 +23,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class AppVpnService : VpnService() {
@@ -32,15 +31,11 @@ class AppVpnService : VpnService() {
         private const val TAG = "AppVpnService"
         private const val CHANNEL_ID = "onetap_vpn"
         private const val NOTIFICATION_ID = 1001
-        private const val CAPTCHA_CHANNEL = "onetap_freeturn_verification"
-        private const val CAPTCHA_NOTIFICATION = 3
 
         private const val EXTRA_ENGINE = "engine"
         private const val EXTRA_LINK = "raw_link"
         private const val EXTRA_LABEL = "label"
         private const val EXTRA_FREETURN_TICKET = "freeturn_ticket"
-        internal const val EXTRA_CAPTCHA_ID = "freeturn_captcha_id"
-        internal const val ACTION_CAPTCHA = "com.onetapvpn.action.FREETURN_CAPTCHA"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
         private const val EXTRA_ATTEMPT = "vpn_attempt"
         private val processToken = UUID.randomUUID().toString()
@@ -121,11 +116,6 @@ class AppVpnService : VpnService() {
                 if (startId == 0) stopSelf() else stopSelfResult(startId)
             }
         })
-        scope.launch {
-            AndroidFreeTurn.captcha.state.combine(AndroidFreeTurn.activityVisible) { request, visible ->
-                request.forNotification(visible, getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true)
-            }.collect(::showCaptchaNotification)
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -160,7 +150,6 @@ class AppVpnService : VpnService() {
         scope.cancel()
         MihomoEngine.detach(this)
         AndroidFreeTurn.detach(this)
-        showCaptchaNotification(null)
         super.onDestroy()
     }
 
@@ -170,9 +159,6 @@ class AppVpnService : VpnService() {
                 CHANNEL_ID, "OneTap VPN", NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
-            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-                NotificationChannel(CAPTCHA_CHANNEL, "Проверка FreeTurn", NotificationManager.IMPORTANCE_DEFAULT)
-            )
         }
     }
 
@@ -209,31 +195,5 @@ class AppVpnService : VpnService() {
         }
     }
 
-    private fun showCaptchaNotification(request: FreeTurnCaptcha.Request?) {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (request == null || !manager.areNotificationsEnabled()) {
-            manager.cancel(CAPTCHA_NOTIFICATION)
-            return
-        }
-        val open = Intent(this, MainActivity::class.java).apply {
-            action = ACTION_CAPTCHA
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(EXTRA_CAPTCHA_ID, request.id)
-        }
-        val pending = PendingIntent.getActivity(this, CAPTCHA_NOTIFICATION, open,
-            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val notification = NotificationCompat.Builder(this, CAPTCHA_CHANNEL)
-            .setContentTitle("Требуется проверка FreeTurn")
-            .setContentText("Откройте OneTap VPN, чтобы продолжить подключение.")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentIntent(pending)
-            .setAutoCancel(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .build()
-        try {
-            manager.notify(CAPTCHA_NOTIFICATION, notification)
-        } catch (_: SecurityException) {
-            // The current request remains accessible in the activity.
-        }
-    }
+
 }

@@ -2,7 +2,6 @@ package com.onetapvpn.engine
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
-import com.onetapvpn.parser.FreeTurnMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -102,33 +101,9 @@ class FreeTurnEngineTest {
         assertEquals(FreeTurnError.NETWORK, job2.await())
     }
 
-    @Test fun `captcha closes on success and resumes the same attempt`() = runTest {
+    @Test fun `network changes require a fresh handshake`() = runTest {
         val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val engine = engine(runner, captcha)
-        val events = mutableListOf<Long>()
-        backgroundScope.async { engine.connect(11) { id, _ -> events.add(id) } }
-        runCurrent()
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        val request = checkNotNull(captcha.state.value)
-        assertEquals(11L, request.attemptId)
-        captcha.cancel(request.id - 1)
-        assertEquals(request.id, captcha.state.value?.id)
-        runner.signal(FreeTurnSignal.Status(true, true))
-        runCurrent()
-        assertTrue(events.isEmpty())
-        runner.signal(FreeTurnSignal.Captcha("", false))
-        runner.signal(FreeTurnSignal.Status(true, true))
-        runCurrent()
-        assertNull(captcha.state.value)
-        assertEquals(listOf(11L), events)
-    }
-
-    @Test fun `network changes require a fresh handshake and keep the manual deadline`() = runTest {
-        val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val engine = engine(runner, captcha)
+        val engine = engine(runner)
         val events = mutableListOf<EngineEvent>()
         val job = backgroundScope.async { failure { engine.connect(31) { _, event -> events += event } } }
         runCurrent()
@@ -145,18 +120,7 @@ class FreeTurnEngineTest {
         runner.signal(FreeTurnSignal.Status(true, true, handshakeAgeSec = 0, observedAtMillis = 1_200))
         runCurrent()
         assertEquals(EngineEvent.CONNECTED, events.last())
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        val request = checkNotNull(captcha.state.value)
-        advanceTimeBy(400)
-        runner.signal(FreeTurnSignal.Network(null))
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        assertEquals(EngineEvent.WAITING_FOR_NETWORK, events.last())
-        assertEquals(request.deadlineMillis, captcha.state.value?.deadlineMillis)
-        advanceTimeBy(601)
-        assertEquals(FreeTurnError.CAPTCHA_TIMEOUT, job.await())
-        assertNull(captcha.state.value)
+        job.cancel()
     }
 
     @Test fun `unavailable network expires its own recovery window`() = runTest {
@@ -167,56 +131,6 @@ class FreeTurnEngineTest {
         runCurrent()
         advanceTimeBy(120_001)
         assertEquals(FreeTurnError.RECOVERY_TIMEOUT, job.await())
-    }
-
-    @Test fun `repeat challenge cannot extend its deadline`() = runTest {
-        val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val job = async { failure { engine(runner, captcha).connect(6) { _, _ -> } } }
-        runCurrent()
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        val first = captcha.state.value?.id
-        advanceTimeBy(800)
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        assertEquals(first, captcha.state.value?.id)
-        advanceTimeBy(201)
-        assertEquals(FreeTurnError.CAPTCHA_TIMEOUT, job.await())
-        assertNull(captcha.state.value)
-    }
-
-    @Test fun `cancel and wrong origin close the current challenge without falling back`() = runTest {
-        val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val cancellation = async { failure { engine(runner, captcha).connect(5) { _, _ -> } } }
-        runCurrent()
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
-        runCurrent()
-        captcha.cancel(checkNotNull(captcha.state.value).id)
-        assertEquals(FreeTurnError.CAPTCHA_CANCELLED, cancellation.await())
-        assertNull(captcha.state.value)
-
-        val other = FakeRunner()
-        val mismatch = async { failure { engine(other, captcha).connect(9) { _, _ -> } } }
-        runCurrent()
-        other.signal(FreeTurnSignal.Captcha("https://example.com/challenge", true))
-        assertEquals(FreeTurnError.CAPTCHA, mismatch.await())
-        assertNull(captcha.state.value)
-        assertFalse(FreeTurnCaptchaUrl.isLocal("http://localhost:8765@example.com/challenge"))
-        assertFalse(FreeTurnCaptchaUrl.isLocal("http://localhost:8765//example.com/challenge"))
-        assertFalse(FreeTurnCaptchaUrl.isLocal("http://localhost:8766/challenge"))
-        assertFalse(FreeTurnCaptchaUrl.isLocal("file:///challenge"))
-    }
-
-    @Test fun `background notification requires permission and does not consume the UI request`() {
-        val captcha = FreeTurnCaptcha()
-        captcha.show(3, "http://localhost:8765/challenge", 1000) { }
-        val request = captcha.state.value
-        assertEquals(request, request.forNotification(activityVisible = false, allowed = true))
-        assertNull(request.forNotification(activityVisible = true, allowed = true))
-        assertNull(request.forNotification(activityVisible = false, allowed = false))
-        assertEquals(request, captcha.state.value)
     }
 
     @Test fun `late release unlocks a future switch after the controller deadline`() = runTest {
@@ -247,8 +161,7 @@ class FreeTurnEngineTest {
 
     @Test fun `switch waits for worker death and ignores events from FreeTurn afterwards`() = runTest {
         val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val engine = engine(runner, captcha)
+        val engine = engine(runner)
         val controller = SessionController(backgroundScope, { profile ->
             if (profile.engine == Engine.FREETURN) engine
             else if (profile.rawLink == "invalid") throw SessionFailure("Invalid test profile.")
@@ -267,45 +180,33 @@ class FreeTurnEngineTest {
         runCurrent()
         assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
         assertEquals(0, runner.stops)
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
         runCurrent()
-        assertTrue(captcha.state.value != null)
         controller.connect(owner, ServerProfile(Engine.AMNEZIA_WG, "valid", "Fallback test"))
         runCurrent()
         assertEquals(SessionPhase.DISCONNECTING, owner.state.value.phase)
-        assertNull(captcha.state.value)
         runner.released.complete(true)
         runCurrent()
         assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
         val current = owner.state.value
         runner.signal(FreeTurnSignal.Status(false, false))
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/late", true))
         runCurrent()
         assertEquals(current, owner.state.value)
-        assertNull(captcha.state.value)
     }
 
-    @Test fun `revoke clears manual verification and waits for native shutdown`() = runTest {
+    @Test fun `revoke waits for native shutdown`() = runTest {
         val runner = FakeRunner()
-        val captcha = FreeTurnCaptcha()
-        val engine = engine(runner, captcha)
+        val engine = engine(runner)
         val controller = SessionController(backgroundScope, { engine })
         val owner = controller.attach()
         controller.connect(owner, ServerProfile(Engine.FREETURN, "synthetic", "FreeTurn"))
         runCurrent()
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/challenge", true))
         runCurrent()
-        val first = checkNotNull(captcha.state.value)
         val stop = controller.revoke(owner)
         runCurrent()
-        assertNull(captcha.state.value)
         assertFalse(stop.isCompleted)
-        captcha.cancel(first.id)
-        runner.signal(FreeTurnSignal.Captcha("http://localhost:8765/late", true))
         runner.released.complete(true)
         assertEquals(StopResult.RELEASED, stop.await())
         assertEquals(1, runner.stops)
-        assertNull(captcha.state.value)
     }
 
     @Test fun `partial startup failure stops once and does not restart the previous engine`() = runTest {
@@ -332,9 +233,9 @@ class FreeTurnEngineTest {
         assertEquals(1, legacyStarts)
     }
 
-    private fun TestScope.engine(runner: FakeRunner, captcha: FreeTurnCaptcha = FreeTurnCaptcha()) = FreeTurnEngine(
-        FreeTurnMode.RELAY, { listener -> runner.also { it.signal = listener } }, captcha,
-        { testScheduler.currentTime }, connectTimeoutMillis = 500, captchaTimeoutMillis = 1_000,
+    private fun TestScope.engine(runner: FakeRunner) = FreeTurnEngine(
+        { listener -> runner.also { it.signal = listener } },
+        { testScheduler.currentTime }, connectTimeoutMillis = 500,
         releaseTimeoutMillis = 2_000
     )
 

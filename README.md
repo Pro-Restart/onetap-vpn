@@ -41,9 +41,9 @@ TUN-интерфейс не создавался.
 
 ## FreeTurn
 
-Поддерживаемые ABI SDK — `arm64-v8a` и `armeabi-v7a`. На `x86_64` FreeTurn сообщает о несовместимости до загрузки JNI. Для Relay в debug используется локальная страница капчи SDK v4.2.1 с ручным подтверждением, таймаутом и отменой. Аутентификация владельца локального порта остаётся отдельной задачей. Подключение в release закрыто.
+Поддерживаемые ABI SDK — `arm64-v8a` и `armeabi-v7a`. На `x86_64` FreeTurn сообщает о несовместимости до загрузки JNI. Для Relay в debug требуется VK-сессия. Откройте «Сессия VK для FreeTurn», чтобы войти в WebView или импортировать cookies своего аккаунта. Для сброса остановите FreeTurn и выберите «Очистить сессию». Подключение в release закрыто.
 
-При сборке Gradle получает официальный `freeturn.aar` v4.2.1 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v4.2.1/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v4.2.1)
+При сборке Gradle получает официальный `freeturn.aar` v5.0.0 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v5.0.0/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v5.0.0)
 
 FreeTurn запускает ядро в отдельном процессе. Перед переключением OneTap запрашивает остановку и ждёт подтверждения завершения процесса. Профиль `freeturn://` требует версию, провайдера и `peer`. Для подключения обоих режимов нужен WG/AWG-конфиг. Для Relay также нужен звонок ВК. Если `vk` или `wg` отсутствуют, приложение предложит ввести их перед подключением. Одна ссылка на звонок профиля не создаёт.
 

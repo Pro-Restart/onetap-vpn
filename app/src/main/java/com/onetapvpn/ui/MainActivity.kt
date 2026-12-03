@@ -27,12 +27,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
-import com.onetapvpn.engine.AndroidFreeTurn
+import com.onetapvpn.engine.FreeTurnVkSession
 import com.onetapvpn.engine.displayText
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.subscriptionUri
 import com.onetapvpn.profiles.CatalogProfile
@@ -53,9 +54,8 @@ class MainActivity : ComponentActivity() {
 
     private val updates by lazy { AppUpdates(applicationContext) }
 
-    private var resumed by mutableStateOf(false)
-    private var blockedCaptcha by mutableStateOf<Long?>(null)
     private class RelayDraftSelection(val entry: CatalogProfile, val draft: FreeTurnImport.RelayDraft)
+    private var vkAuth by mutableStateOf(false)
     private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
     private val filePicker = registerForActivityResult(
@@ -79,9 +79,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppUpdateJob.schedule(applicationContext)
-        readCaptchaAction(intent)
         setContent {
-            val captcha by AndroidFreeTurn.captcha.state.collectAsState()
             val current by produceState(session.value, session) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     session.collect { value = it }
@@ -137,9 +135,7 @@ class MainActivity : ComponentActivity() {
                             }
                         } else null,
                         onConnectClick = { requestConnect() },
-                        onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
-                            { blockedCaptcha = null }
-                        } else null
+                        onOpenVk = { vkAuth = true }
                     )
                     if (subscriptionDialog) {
                         SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
@@ -147,42 +143,16 @@ class MainActivity : ComponentActivity() {
                             screen.importSubscription(url, cleartext)
                         }
                     }
-                    captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
-                        FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
-                    }
-                    relayDraft?.takeIf { captcha == null }?.let { edit ->
+                    if (vkAuth) FreeTurnVkDialog(onDismiss = { vkAuth = false })
+                    relayDraft?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null
                             val completed = edit.entry.profile.copy(rawLink = ready.link, label = ready.profile.mode.label)
-                            if (screen.replaceSelected(edit.entry, completed)) requestNotifications(completed)
+                            if (screen.replaceSelected(edit.entry, completed)) requestConnect()
                         }
                     }
                 }
             }
-        }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        readCaptchaAction(intent)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        resumed = true
-        AndroidFreeTurn.activityVisible.value = true
-    }
-
-    override fun onPause() {
-        resumed = false
-        AndroidFreeTurn.activityVisible.value = false
-        super.onPause()
-    }
-
-    private fun readCaptchaAction(intent: Intent?) {
-        val request = AndroidFreeTurn.captcha.state.value
-        blockedCaptcha = request?.id?.takeIf {
-            intent?.action == AppVpnService.ACTION_CAPTCHA && intent.getLongExtra(AppVpnService.EXTRA_CAPTCHA_ID, -1L) != it
         }
     }
 
@@ -209,7 +179,11 @@ class MainActivity : ComponentActivity() {
                     screen.message = imported.error.message
                     return
                 }
-                is FreeTurnImport.Valid -> Unit
+                is FreeTurnImport.Valid -> if (imported.profile.mode == FreeTurnMode.RELAY &&
+                    !FreeTurnVkSession.available(applicationContext)) {
+                    vkAuth = true
+                    return
+                }
             }
         }
         requestNotifications(profile)
@@ -264,7 +238,7 @@ private fun MainScreen(
     onSelectProfile: (UUID) -> Unit,
     onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
-    onOpenCaptcha: (() -> Unit)? = null,
+    onOpenVk: () -> Unit,
     vpnStatus: String? = null,
     onDisconnect: (() -> Unit)? = null
 ) {
@@ -327,7 +301,7 @@ private fun MainScreen(
 
         if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
 
-        if (onOpenCaptcha != null) TextButton(onClick = onOpenCaptcha) { Text("Открыть ручную проверку") }
+        TextButton(onClick = onOpenVk) { Text("Сессия VK для FreeTurn") }
 
         Button(
             onClick = onConnectClick,
