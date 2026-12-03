@@ -40,8 +40,7 @@ import com.onetapvpn.BuildConfig
 import com.onetapvpn.engine.FreeTurnVkSession
 import java.net.URI
 
-private const val vkLogin = "https://id.vk.ru/account/"
-private const val vkMobileFallback = "https://m.vk.com/"
+private const val vkLogin = "https://m.vk.com/"
 private const val vkPackage = "com.vkontakte.android"
 private val vkAppSchemes = setOf("vk", "vkauthorize")
 private val vkCookieHosts = listOf(
@@ -79,7 +78,7 @@ private fun openVkApp(view: WebView, request: WebResourceRequest) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .setPackage(vkPackage))
         }.isSuccess
-    if (!opened) view.loadUrl(fallback ?: vkMobileFallback)
+    if (!opened) view.loadUrl(fallback ?: vkLogin)
 }
 
 private fun diagnosticHost(url: String): String =
@@ -166,7 +165,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                     TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
                 }
                 TextButton(enabled = !clearing, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
-                TextButton(enabled = !clearing, onClick = { view?.loadUrl(vkMobileFallback) }) {
+                TextButton(enabled = !clearing, onClick = { view?.loadUrl(vkLogin) }) {
                     Text("Открыть мобильный VK")
                 }
                 message?.let { Text(it) }
@@ -208,7 +207,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
 
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                     val scheme = request.url.scheme?.lowercase()
-                                    if (scheme == "https") return false
+                                    if (scheme == "http" || scheme == "https") return false
                                     if (scheme == "intent" || scheme in vkAppSchemes) {
                                         if (request.isForMainFrame && request.hasGesture() &&
                                             view.url?.let(::allowedVkLogin) == true) {
