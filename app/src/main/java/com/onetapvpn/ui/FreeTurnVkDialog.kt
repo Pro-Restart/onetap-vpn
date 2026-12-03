@@ -44,6 +44,7 @@ private val vkCookieHosts = listOf(
     "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "m.vk.ru", "id.vk.ru",
     "login.vk.com", "login.vk.ru", "oauth.vk.com"
 )
+// CookieManager matches Domain=.vk.com and Domain=.vk.ru on their canonical HTTPS hosts.
 private val vkLoginHosts = (vkCookieHosts + listOf("id.vk.ru", "id.vk.com", "vk.id", "www.vk.com")).toSet()
 
 internal fun allowedVkLogin(url: String): Boolean = runCatching {
@@ -87,7 +88,15 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
 
     fun finish() {
         input = ""
-        clearBrowser(onDismiss)
+        view?.stopLoading()
+        jar.flush()
+        onDismiss()
+    }
+
+    fun logout() {
+        input = ""
+        if (FreeTurnVkSession.clear(context)) clearBrowser(onDismiss)
+        else message = "Отключите FreeTurn и повторите сброс сессии"
     }
 
     fun save() {
@@ -110,8 +119,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     DisposableEffect(Unit) {
         onDispose {
             view?.destroy()
-            WebStorage.getInstance().deleteAllData()
-            jar.removeAllCookies { jar.flush() }
+            jar.flush()
         }
     }
 
@@ -133,6 +141,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                     }
                     TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
                 }
+                TextButton(enabled = !clearing, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
                 message?.let { Text(it) }
                 pageError?.let {
                     Text(it)
@@ -168,10 +177,13 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                             jar.setAcceptCookie(true)
                             jar.setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {
+                                private var mainDocument: String? = null
+
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                                     request.url.scheme?.lowercase() !in setOf("http", "https")
 
                                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                                    mainDocument = url.substringBefore('#')
                                     trustedPage = false
                                     pageError = null
                                     Log.d(vkAuthTag, "pageStarted host=${diagnosticHost(url)}")
@@ -195,9 +207,13 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                                 }
 
                                 override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                                    trustedPage = false
                                     handler.cancel()
-                                    pageError = "Ошибка проверки сертификата VK"
+                                    // This callback has no request or main-frame flag.
+                                    // Reject the resource and show a page error only for the document.
+                                    if (error.url?.substringBefore('#') == mainDocument) {
+                                        trustedPage = false
+                                        pageError = "Ошибка проверки сертификата VK"
+                                    }
                                 }
                             }
                             loadUrl(vkLogin)
@@ -215,7 +231,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         title = { Text("Сессия VK для FreeTurn") },
         text = {
             Column {
-                TextButton(enabled = !clearing, onClick = { clearBrowser { web = true } }) { Text("Войти в VK") }
+                TextButton(enabled = !clearing, onClick = { web = true }) { Text("Войти в VK") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { if (it.length <= 16_384) input = it },
@@ -230,11 +246,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
             TextButton(enabled = !clearing, onClick = ::save) { Text("Сохранить сессию") }
         },
         dismissButton = {
-            TextButton(enabled = !clearing, onClick = {
-                input = ""
-                if (FreeTurnVkSession.clear(context)) finish()
-                else message = "Отключите FreeTurn и повторите сброс сессии"
-            }) { Text("Очистить сессию") }
+            TextButton(enabled = !clearing, onClick = ::logout) { Text("Очистить сессию") }
             TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
         }
     )

@@ -45,7 +45,7 @@ internal object FreeTurnVkSession {
                 if (value.isNotEmpty()) cookies.putIfAbsent(name, value)
             }
         }
-        if ("remixsid" !in cookies && "remixnsid" !in cookies) return null
+        if (sessionCookieNames.none(cookies::containsKey)) return null
         val header = cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
         return header.takeIf { it.length <= 16_384 }?.let { Session(it, userAgent) }
     }
@@ -109,5 +109,6 @@ internal object FreeTurnVkSession {
         }
     }
 
+    private val sessionCookieNames = setOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")
     private val cookieName = Regex("[A-Za-z0-9_.-]+")
 }

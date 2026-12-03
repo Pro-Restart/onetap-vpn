@@ -57,6 +57,14 @@ class FreeTurnProfileTest {
         assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru:8080/account/"))
     }
 
+    @Test fun vkSessionAcceptsModernAuthorizationCookieNames() {
+        for (name in listOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")) {
+            assertEquals("$name=synthetic", FreeTurnVkSession.parse("$name=synthetic")?.cookies)
+            assertNull(FreeTurnVkSession.parse("$name=; theme=dark"))
+        }
+        assertNull(FreeTurnVkSession.parse("remixlang=en; theme=dark"))
+    }
+
     @Test fun vkSessionMergesDomainsAndAcceptsSdkJson() {
         val session = FreeTurnVkSession.merge(
             listOf("remixsid=; locale=en", "remixnsid=second; companion=abc==", "remixsid=first; locale=en"),
