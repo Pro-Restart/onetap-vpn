@@ -97,6 +97,18 @@ class MihomoProfilesTest {
         assertEquals("silent", config["log-level"])
     }
 
+    @Test fun subscriptionKeepsYamlNamesAndFallsBackForBlankOrMissingNames() {
+        val yaml = """
+            proxies:
+              - {name: "🇫🇮 Финляндия-Xray_in", type: vless, server: example.com, port: 443, uuid: 00000000-0000-4000-8000-000000000001}
+              - {name: '   ', type: hysteria2, server: example.net, port: 443, password: synthetic}
+              - {type: hysteria2, server: example.org, port: 8443, password: synthetic}
+        """.trimIndent()
+        val profiles = decodeSubscription(yaml.toByteArray()).profiles
+        assertEquals(listOf("🇫🇮 Финляндия-Xray_in", "Mihomo · Hysteria2 2", "Mihomo · Hysteria2 3"), profiles.map { it.label })
+        assertEquals("onetap", generated(profiles.first()).second["name"])
+    }
+
     @Test fun malformedSourcesHaveOnlyARejectionCount() {
         val report = LinkParser.parseWithReport("mieru://!dummy-secret\nvless://invalid\nvmess://ignored")
         assertTrue(report.profiles.isEmpty())

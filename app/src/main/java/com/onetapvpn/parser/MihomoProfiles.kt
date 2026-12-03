@@ -33,9 +33,12 @@ internal object MihomoProfiles {
         }
         val entries = root["proxies"] as? List<*> ?: return Subscription(emptyList(), 1)
         val valid = entries.mapNotNull { entry ->
-            runCatching { sanitize(entry as Map<*, *>) }.getOrNull()
+            runCatching {
+                val source = entry as Map<*, *>
+                sanitize(source) to (source["name"] as? String)?.takeIf(String::isNotBlank)
+            }.getOrNull()
         }
-        return Subscription(valid.mapIndexed { i, proxy -> profile(proxy, i + 1) }, entries.size - valid.size)
+        return Subscription(valid.mapIndexed { i, (proxy, name) -> profile(proxy, i + 1, name) }, entries.size - valid.size)
     }
 
     fun recognizes(link: String): Boolean = scheme(link) in proxyNames || scheme(link) in setOf("hy2", "mierus")
@@ -86,8 +89,10 @@ internal object MihomoProfiles {
         ))
     }
 
-    private fun profile(proxy: Map<String, Any>, index: Int) =
-        ServerProfile(Engine.MIHOMO, dump(proxy), "Mihomo · ${proxyNames.getValue(proxy.getValue("type") as String)} $index")
+    private fun profile(proxy: Map<String, Any>, index: Int, name: String? = null): ServerProfile {
+        val label = name ?: "Mihomo · ${proxyNames.getValue(proxy.getValue("type") as String)} $index"
+        return ServerProfile(Engine.MIHOMO, dump(proxy), label)
+    }
 
     private fun sanitize(source: Map<*, *>): Map<String, Any> {
         val type = source.text("type").lowercase()

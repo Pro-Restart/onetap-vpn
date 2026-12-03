@@ -29,3 +29,9 @@
 - Поля сессии и разрешённые адреса зависят от официального контракта v6.0.0. Проверить их до реализации и использовать ручной импорт той же сессии при недоступности веб-входа.
 - Блокировка или лимит API оставляет последний успешный результат доступным и откладывает сетевую попытку.
 - Ошибка Keystore или отозванная VK-сессия требует повторного входа. Приложение отображает безопасную причину.
+
+## Проверка официального AAR
+
+Релиз Android-клиента [v6.0.0, коммит 8ed7902](https://github.com/hackdiaz-dev/turn-proxy-android/releases/tag/v6.0.0) использует ядро v5.0.0. Скачанный официальный [freeturn.aar](https://github.com/hackdiaz-dev/free-turn-proxy/releases/expanded_assets/v5.0.0) имеет SHA-256 `dac04bd1c6526d7c0ac63039cb3262850a183771d99aae4bda50c08bd8a9e85e`. Архив содержит `libgojni.so` для `arm64-v8a` и `armeabi-v7a`, классы `com.freeturn.core.mobile` и `go`.
+
+Публичный `Mobile.setVKSession(cookies, userAgent)` вызывает `SaveSession`, которая сериализует сессию в JSON и записывает её на диск. Шифрование копии в приложении не защищает копию SDK. Для подключения Relay по текущему контракту нужен официальный API для сессии только в памяти или проверенная сборка из публичных исходников с таким режимом. Поведение при обновлении cookies и после аварийного завершения процесса также подлежит проверке. [mobile/api.go:129](https://github.com/hackdiaz-dev/free-turn-proxy/blob/v5.0.0/mobile/api.go#L129-L152) · [cookies.go:241](https://github.com/hackdiaz-dev/free-turn-proxy/blob/v5.0.0/internal/provider/vk/internal/vkauth/cookies.go#L241-L250)
