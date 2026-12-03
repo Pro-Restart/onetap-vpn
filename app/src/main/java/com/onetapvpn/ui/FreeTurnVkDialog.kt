@@ -31,10 +31,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import com.onetapvpn.BuildConfig
 import com.onetapvpn.engine.FreeTurnVkSession
 import java.net.URI
 
-private const val vkLogin = "https://id.vk.ru/account/"
+private const val vkLogin = "https://m.vk.com/"
 private val vkCookieHosts = listOf(
     "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "m.vk.ru", "id.vk.ru",
     "login.vk.com", "login.vk.ru", "oauth.vk.com"
@@ -117,7 +119,7 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
                 usePlatformDefaultWidth = false,
                 dismissOnBackPress = false,
                 dismissOnClickOutside = false,
-                securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn
+                securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn
             )
         ) {
             Surface(modifier = Modifier.fillMaxSize()) {
@@ -202,7 +204,7 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = { if (!clearing) finish() },
-        properties = DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn),
         title = { Text("Сессия VK для FreeTurn") },
         text = {
             Column {
