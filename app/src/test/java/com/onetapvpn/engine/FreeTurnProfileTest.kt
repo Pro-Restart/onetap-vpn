@@ -40,6 +40,28 @@ class FreeTurnProfileTest {
         PersistentKeepalive = 25
     """.trimIndent()
 
+    @Test fun freeTurnModeOverridesTheProviderWithoutChangingTheSourceProfile() {
+        val link = link("provider" to "vk", "vk" to "test_code")
+        val relay = FreeTurnLinkParser.parse(link, FreeTurnMode.RELAY) as FreeTurnImport.Valid
+        val direct = FreeTurnLinkParser.parse(link, FreeTurnMode.DIRECT) as FreeTurnImport.Valid
+        fun config(profile: FreeTurnImport.Valid) = Json.parseToJsonElement(profile.profile.coreConfig).jsonObject
+        assertEquals(JsonPrimitive("vk"), config(relay)["provider"])
+        assertEquals(listOf(JsonPrimitive("test_code")), config(relay).getValue("vk").jsonObject.getValue("links").jsonArray)
+        assertEquals(JsonPrimitive("direct"), config(direct)["provider"])
+        assertFalse(config(direct).getValue("vk").jsonObject.containsKey("links"))
+        assertEquals(config(relay)["tunnel"], config(direct)["tunnel"])
+        assertEquals(FreeTurnMode.DIRECT, parse(direct.link).mode)
+        assertEquals(FreeTurnMode.RELAY, parse(link).mode)
+        assertTrue(FreeTurnLinkParser.parse(link(), FreeTurnMode.RELAY) is FreeTurnImport.RelayDraft)
+    }
+
+    @Test fun onlyRelayRequiresVkSession() {
+        assertFalse(FreeTurnMode.RELAY.canConnect(false))
+        assertTrue(FreeTurnMode.RELAY.canConnect(true))
+        assertTrue(FreeTurnMode.DIRECT.canConnect(false))
+        assertTrue(FreeTurnMode.DIRECT.canConnect(true))
+    }
+
     @Test fun vkDeepLinkTargetsOnlyTheOfficialApp() {
         assertTrue(com.onetapvpn.ui.isVkAppLink("vk", "com.vkontakte.android"))
         assertTrue(com.onetapvpn.ui.isVkAppLink("vkauthorize", null))

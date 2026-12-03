@@ -140,7 +140,14 @@ class MainActivity : ComponentActivity() {
                             }
                         } else null,
                         onConnectClick = { requestConnect() },
-                        onOpenVk = { vkAuth = true }
+                        onOpenVk = { vkAuth = true },
+                        freeTurnMode = model.freeTurnMode,
+                        onFreeTurnMode = { mode ->
+                            if (model.freeTurnMode != mode && !pendingVpn.awaitingPermission) {
+                                model.freeTurnMode = mode
+                                if (current.engine == Engine.FREETURN && current.canDisconnect) requestConnect()
+                            }
+                        }
                     )
                     if (subscriptionDialog) {
                         SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
@@ -187,10 +194,10 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Выберите профиль", Toast.LENGTH_SHORT).show()
             return
         }
-        val profile = entry.profile
+        var profile = entry.profile
 
         if (profile.engine == Engine.FREETURN) {
-            when (val imported = FreeTurnLinkParser.parse(profile.rawLink)) {
+            when (val imported = FreeTurnLinkParser.parse(profile.rawLink, model.freeTurnMode)) {
                 is FreeTurnImport.RelayDraft -> {
                     relayDraft = RelayDraftSelection(entry, imported)
                     return
@@ -199,10 +206,14 @@ class MainActivity : ComponentActivity() {
                     screen.message = imported.error.message
                     return
                 }
-                is FreeTurnImport.Valid -> if (imported.profile.mode == FreeTurnMode.RELAY &&
-                    !FreeTurnVkSession.available(applicationContext)) {
-                    vkAuth = true
-                    return
+                is FreeTurnImport.Valid -> {
+                    val mode = imported.profile.mode
+                    if (!mode.canConnect(mode == FreeTurnMode.DIRECT || FreeTurnVkSession.available(applicationContext))) {
+                        screen.message = "Для FreeTurn Relay войдите в VK"
+                        vkAuth = true
+                        return
+                    }
+                    profile = profile.copy(rawLink = imported.link, label = mode.label)
                 }
             }
         }
@@ -259,6 +270,8 @@ private fun MainScreen(
     onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
     onOpenVk: () -> Unit,
+    freeTurnMode: FreeTurnMode,
+    onFreeTurnMode: (FreeTurnMode) -> Unit,
     vpnStatus: String? = null,
     onDisconnect: (() -> Unit)? = null
 ) {
@@ -321,6 +334,18 @@ private fun MainScreen(
 
         if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
 
+        if (selectedProfile?.engine == Engine.FREETURN) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (mode in FreeTurnMode.entries) {
+                    FilterChip(
+                        selected = mode == freeTurnMode,
+                        enabled = canChangeCatalog,
+                        onClick = { onFreeTurnMode(mode) },
+                        label = { Text(if (mode == FreeTurnMode.RELAY) "Relay" else "Direct") }
+                    )
+                }
+            }
+        }
         TextButton(onClick = onOpenVk) { Text("Сессия VK для FreeTurn") }
 
         Button(

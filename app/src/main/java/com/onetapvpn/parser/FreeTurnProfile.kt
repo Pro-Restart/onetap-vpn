@@ -16,7 +16,9 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 internal enum class FreeTurnMode(val provider: String, val label: String) {
-    RELAY("vk", "FreeTurn Relay"), DIRECT("direct", "FreeTurn Direct")
+    RELAY("vk", "FreeTurn Relay"), DIRECT("direct", "FreeTurn Direct");
+
+    fun canConnect(hasVkSession: Boolean): Boolean = this == DIRECT || hasVkSession
 }
 
 internal enum class FreeTurnImportError(val message: String) {
@@ -59,7 +61,7 @@ internal object FreeTurnLinkParser {
     private val ipv6Literal = Regex("[0-9A-Fa-f:.]+")
     private val hexKey = Regex("[0-9A-Fa-f]{64}")
 
-    fun parse(link: String): FreeTurnImport {
+    fun parse(link: String, modeOverride: FreeTurnMode? = null): FreeTurnImport {
         if (!link.startsWith(SCHEME, ignoreCase = true) || link.length - SCHEME.length !in 1..MAX_ENCODED) {
             return FreeTurnImport.Invalid(FreeTurnImportError.FORMAT)
         }
@@ -80,7 +82,18 @@ internal object FreeTurnLinkParser {
         }
 
         return try {
-            profile(json, link)
+            if (modeOverride == null) profile(json, link)
+            else {
+                val fields = buildJsonObject {
+                    json.forEach { (key, value) ->
+                        if (key != "vk" || modeOverride == FreeTurnMode.RELAY) put(key, value)
+                    }
+                    put("provider", modeOverride.provider)
+                }
+                val bytes = fields.toString().toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_DECODED) invalid(FreeTurnImportError.FORMAT)
+                profile(fields, SCHEME + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes))
+            }
         } catch (e: InvalidOption) {
             FreeTurnImport.Invalid(e.error)
         }

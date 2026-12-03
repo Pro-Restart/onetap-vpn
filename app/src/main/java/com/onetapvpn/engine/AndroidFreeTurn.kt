@@ -43,7 +43,7 @@ internal object AndroidFreeTurn {
         if (VpnService.prepare(context) != null) fail(FreeTurnError.PERMISSION)
 
         val relay = parsed.mode == FreeTurnMode.RELAY
-        if (relay && !FreeTurnVkSession.available(context)) fail(FreeTurnError.AUTH)
+        if (!parsed.mode.canConnect(!relay || FreeTurnVkSession.available(context))) fail(FreeTurnError.AUTH)
         val settings = try {
             Mobile.setLogBuffer(false)
             if (Mobile.validateConfig(parsed.coreConfig).isNotEmpty()) fail(FreeTurnError.CONFIG)

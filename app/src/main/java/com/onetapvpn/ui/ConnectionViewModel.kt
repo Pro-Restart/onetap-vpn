@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.LinkParser
 import com.onetapvpn.parser.SubscriptionError
 import com.onetapvpn.parser.SubscriptionFailure
@@ -34,6 +35,7 @@ import kotlin.coroutines.coroutineContext
 internal class ConnectionViewModel(application: Application) : AndroidViewModel(application) {
     val screen = ProcessProfileCatalog.get(application)
     val vpnPermission = PendingVpnPermission()
+    var freeTurnMode by mutableStateOf(FreeTurnMode.RELAY)
 }
 
 private object ProcessProfileCatalog {

@@ -1,4 +1,10 @@
-## ADDED Requirements
+# freeturn-release-monitor Specification
+
+## Purpose
+
+Отслеживание стабильных релизов ядра FreeTurn и уведомление команды о доступном обновлении.
+
+## Requirements
 
 ### Requirement: Плановая и ручная проверка релизов FreeTurn
 
