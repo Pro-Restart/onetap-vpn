@@ -67,6 +67,36 @@ internal class SubscriptionImporter(
         }
     }
 
+    suspend fun loadFile(bytes: ByteArray, httpConfirmed: Boolean = false): LinkParser.ImportReport {
+        val parts = subscriptionParts(bytes)
+        if (!httpConfirmed && parts.filterIsInstance<SubscriptionPart.Links>().any { part ->
+                part.entries.any { it.trim().startsWith("http://", true) && !FreeTurnLinkParser.isBareCall(it.trim()) }
+            }) throw SubscriptionFailure(SubscriptionError.HTTP_CONFIRMATION_REQUIRED)
+
+        return withTimeoutOrNull(timeoutMillis) {
+            val result = ImportAccumulator()
+            var failure: SubscriptionFailure? = null
+            for (part in parts) when (part) {
+                is SubscriptionPart.Yaml -> result.append(part.report)
+                is SubscriptionPart.Links -> for (entry in part.entries) {
+                    val link = entry.trim()
+                    if (isSubscriptionUrl(link) && !FreeTurnLinkParser.isBareCall(link)) {
+                        try {
+                            result.append(load(link, httpConfirmed))
+                        } catch (error: SubscriptionFailure) {
+                            failure = failure ?: error
+                            result.reject()
+                        }
+                    } else {
+                        result.append(LinkParser.parseSubscription(sequenceOf(link), result.size))
+                    }
+                }
+            }
+            if (result.size == 0) failure?.let { throw it }
+            result.result()
+        } ?: throw SubscriptionFailure(SubscriptionError.TIMEOUT)
+    }
+
     private suspend fun download(initial: URI): LinkParser.ImportReport {
         var uri = initial
         repeat(4) { hop ->

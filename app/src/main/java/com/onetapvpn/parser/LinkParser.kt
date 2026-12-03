@@ -19,17 +19,22 @@ object LinkParser {
     internal fun parseWithReport(content: String): ImportReport {
         val yaml = MihomoProfiles.subscription(content.removePrefix("\uFEFF"))
         if (yaml != null) return ImportReport(yaml.proxies, emptyList(), yaml.rejected, yaml.rejected)
-        val entries = content.lineSequence().flatMap { line ->
-            line.trim().removePrefix("\uFEFF").splitToSequence(uriSeparator).flatMap {
-                if (MihomoProfiles.recognizes(it.trim())) sequenceOf(it) else it.splitToSequence(',')
-            }
-        }
-        return parseEntries(entries, subscription = false)
+        return parseEntries(subscriptionEntries(content), subscription = false)
     }
 
-    internal fun parseSubscription(lines: Sequence<String>): ImportReport = parseEntries(lines, subscription = true)
+    internal fun subscriptionEntries(content: String): Sequence<String> = content.lineSequence().flatMap { line ->
+        val text = line.trim().removePrefix("\uFEFF")
+        if (text.startsWith('#')) sequenceOf(text)
+        else text.splitToSequence(uriSeparator).flatMap {
+            if (MihomoProfiles.recognizes(it.trim()) || isSubscriptionUrl(it.trim())) sequenceOf(it)
+            else it.splitToSequence(',')
+        }
+    }
 
-    private fun parseEntries(entries: Sequence<String>, subscription: Boolean): ImportReport {
+    internal fun parseSubscription(lines: Sequence<String>, offset: Int = 0): ImportReport =
+        parseEntries(lines, subscription = true, offset = offset)
+
+    private fun parseEntries(entries: Sequence<String>, subscription: Boolean, offset: Int = 0): ImportReport {
         val profiles = mutableListOf<ServerProfile>()
         val errors = mutableListOf<FreeTurnImportError>()
         var unrecognized = 0
@@ -39,7 +44,7 @@ object LinkParser {
             if (link.isBlank() || (subscription && link.startsWith('#'))) continue
             val previousSize = profiles.size
             if (MihomoProfiles.recognizes(link)) {
-                val imported = MihomoProfiles.fromLink(link, profiles.size + 1)
+                val imported = MihomoProfiles.fromLink(link, offset + profiles.size + 1)
                 if (imported.isEmpty()) mihomoRejected++
                 profiles.addAll(imported)
             } else if (link.startsWith(FreeTurnLinkParser.SCHEME, ignoreCase = true)) {

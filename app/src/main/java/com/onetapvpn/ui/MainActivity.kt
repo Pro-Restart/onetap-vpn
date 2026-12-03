@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
     private val updates by lazy { AppUpdates(applicationContext) }
 
     private class RelayDraftSelection(val entry: CatalogProfile, val draft: FreeTurnImport.RelayDraft)
+    private var confirmFileHttp by mutableStateOf<Uri?>(null)
     private var vkAuth by mutableStateOf(false)
     private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
@@ -124,7 +125,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = current.attemptId?.takeIf { current.canDisconnect }?.let { id ->
                             { AppVpnService.stop(this, id) }
                         },
-                        onPickFile = { filePicker.launch("text/plain") },
+                        onPickFile = { filePicker.launch("*/*") },
                         onPickSubscription = { subscriptionDialog = true },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = screen::select,
@@ -143,6 +144,22 @@ class MainActivity : ComponentActivity() {
                             screen.importSubscription(url, cleartext)
                         }
                     }
+                    confirmFileHttp?.let { uri ->
+                        AlertDialog(
+                            onDismissRequest = { confirmFileHttp = null },
+                            title = { Text("Загрузка подписок по HTTP") },
+                            text = { Text("Файл содержит URL подписок с незашифрованным соединением.") },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmFileHttp = null
+                                    loadProfilesFrom(uri, httpConfirmed = true)
+                                }) { Text("Продолжить") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmFileHttp = null }) { Text("Отмена") }
+                            }
+                        )
+                    }
                     if (vkAuth) FreeTurnVkDialog(onDismiss = { vkAuth = false })
                     relayDraft?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
@@ -156,9 +173,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadProfilesFrom(uri: Uri) {
+    private fun loadProfilesFrom(uri: Uri, httpConfirmed: Boolean = false) {
         val resolver = applicationContext.contentResolver
-        screen.import { resolver.openInputStream(uri) }
+        screen.import(httpConfirmed, onHttpConfirmation = { confirmFileHttp = uri }) { resolver.openInputStream(uri) }
     }
 
     private fun requestConnect() {

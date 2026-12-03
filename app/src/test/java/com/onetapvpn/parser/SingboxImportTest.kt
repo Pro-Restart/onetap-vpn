@@ -98,6 +98,47 @@ class SingboxImportTest {
         }
     }
 
+    @Test fun mixedFileImportsUrisEmbeddedSubscriptionsAndClashYamlInOrder() = runBlocking {
+        val relayDraft = """{"v":1,"peer":"192.0.2.10:51820","provider":"vk"}"""
+        val freeTurn = "freeturn://" + Base64.getUrlEncoder().withoutPadding().encodeToString(relayDraft.toByteArray())
+        val embedded = "https://example.com/sub"
+        val cleartext = "http://example.net/sub"
+        val input = """
+            tt://synthetic#First
+            $freeTurn
+            $mihomoVless
+            $hysteria
+            mieru://demo:synthetic@example.org:443?protocol=TCP
+            $embedded
+
+            proxies:
+              - {name: "YAML profile", type: hysteria2, server: example.org, port: 443, password: synthetic}
+            $cleartext
+        """.trimIndent()
+        val fetched = mutableListOf<String>()
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            fetched += uri.toString()
+            SubscriptionExchange.Body("tt://synthetic#${uri.host}".toByteArray())
+        })
+        try {
+            importer.loadFile(input.toByteArray())
+            fail("Expected cleartext confirmation")
+        } catch (failure: SubscriptionFailure) {
+            assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure.reason)
+        }
+        assertTrue(fetched.isEmpty())
+        for (bytes in listOf(input.toByteArray(), Base64.getEncoder().encode(input.toByteArray()))) {
+            val report = importer.loadFile(bytes, httpConfirmed = true)
+            assertEquals(0, report.unrecognized)
+            assertEquals(
+                listOf("TRUSTTUNNEL", "FREETURN", "MIHOMO", "MIHOMO", "MIHOMO", "TRUSTTUNNEL", "MIHOMO", "TRUSTTUNNEL"),
+                report.profiles.map { it.engine.name }
+            )
+            assertEquals(listOf("example.com", "YAML profile", "example.net"), report.profiles.takeLast(3).map { it.label })
+        }
+        assertEquals(listOf(embedded, cleartext, embedded, cleartext), fetched)
+    }
+
     @Test fun base64AndPlainTextPreserveOrderFragmentsAndCommas() {
         val input = "\uFEFF$mihomoVless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
         val bytes = input.toByteArray()

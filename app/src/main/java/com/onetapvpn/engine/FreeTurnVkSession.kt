@@ -5,6 +5,9 @@ import android.util.AtomicFile
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 internal object FreeTurnVkSession {
     class Session(val cookies: String, val userAgent: String)
@@ -15,14 +18,36 @@ internal object FreeTurnVkSession {
         context.noBackupFilesDir.resolve("freeturn-vk.lock"), "rw"
     )
 
-    fun parse(input: String, userAgent: String): Session? {
-        if (input.length !in 1..16_384 || userAgent.length > 1024 ||
-            input.any(Char::isISOControl) || userAgent.any(Char::isISOControl)) return null
-        val pairs = input.split(';').map(String::trim).filter(String::isNotEmpty)
-        val session = pairs.singleOrNull { it.substringBefore('=') == "remixsid" }
-        if (session?.substringAfter('=', "")?.isNotBlank() != true ||
-            pairs.any { '=' !in it || !it.substringBefore('=').matches(cookieName) }) return null
-        return Session(pairs.joinToString("; "), userAgent)
+    fun parse(input: String, userAgent: String = ""): Session? {
+        val value = input.trim()
+        if (value.length !in 1..16_384) return null
+        if (!value.startsWith('{')) {
+            val header = if (value.startsWith("Cookie:", ignoreCase = true)) value.substringAfter(':').trim() else value
+            return merge(listOf(header), userAgent)
+        }
+        val sdk = runCatching { Json.parseToJsonElement(value) }.getOrNull() as? JsonObject ?: return null
+        val cookies = (sdk["cookies"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        val ua = (sdk["ua"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+        return merge(listOf(cookies), userAgent.ifEmpty { ua })
+    }
+
+    fun merge(headers: Iterable<String>, userAgent: String): Session? {
+        if (userAgent.length > 1024 || userAgent.any(Char::isISOControl)) return null
+        val cookies = linkedMapOf<String, String>()
+        for (header in headers) {
+            if (header.length > 16_384 || header.any(Char::isISOControl)) return null
+            for (part in header.split(';')) {
+                val pair = part.trim()
+                if (pair.isEmpty()) continue
+                val name = pair.substringBefore('=')
+                if ('=' !in pair || !cookieName.matches(name)) return null
+                val value = pair.substringAfter('=')
+                if (value.isNotEmpty()) cookies.putIfAbsent(name, value)
+            }
+        }
+        if ("remixsid" !in cookies && "remixnsid" !in cookies) return null
+        val header = cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+        return header.takeIf { it.length <= 16_384 }?.let { Session(it, userAgent) }
     }
 
     fun available(context: Context) = read(context) != null

@@ -30,7 +30,10 @@ import com.onetapvpn.engine.FreeTurnVkSession
 import java.net.URI
 
 private const val vkLogin = "https://id.vk.ru/account/"
-private val vkCookieHosts = listOf("vk.com", "vk.ru", "login.vk.com", "login.vk.ru", "m.vk.ru")
+private val vkCookieHosts = listOf(
+    "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "m.vk.ru", "id.vk.ru",
+    "login.vk.com", "login.vk.ru", "oauth.vk.com"
+)
 private val vkLoginHosts = (vkCookieHosts + listOf("id.vk.ru", "id.vk.com", "vk.id", "www.vk.com")).toSet()
 
 internal fun allowedVkLogin(url: String): Boolean = runCatching {
@@ -68,6 +71,21 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
         clearBrowser(onDismiss)
     }
 
+    fun save() {
+        val data = if (web) {
+            jar.flush()
+            val cookies = vkCookieHosts.mapNotNull { jar.getCookie("https://$it/") }
+            FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty())
+        } else FreeTurnVkSession.parse(input)
+        input = ""
+        message = when {
+            data == null -> if (web) "Завершите вход в VK и повторите сохранение" else
+                "Сессия VK не найдена или имеет неверный формат"
+            !FreeTurnVkSession.save(context, data) -> "Не удалось сохранить сессию. Отключите FreeTurn и повторите."
+            else -> { finish(); null }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             view?.destroy()
@@ -78,8 +96,19 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = { if (!clearing) finish() },
-        properties = DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
-        title = { Text("Сессия VK для FreeTurn") },
+        properties = DialogProperties(
+            dismissOnBackPress = !web,
+            dismissOnClickOutside = !web,
+            securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn
+        ),
+        title = {
+            Column {
+                Text("Сессия VK для FreeTurn")
+                if (web) TextButton(enabled = !clearing && trustedPage, onClick = ::save) {
+                    Text("Сохранить сессию")
+                }
+            }
+        },
         text = {
             Column {
                 if (web) {
@@ -93,7 +122,7 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                jar.setAcceptThirdPartyCookies(this, false)
+                                jar.setAcceptThirdPartyCookies(this, true)
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                                         !allowedVkLogin(request.url.toString())
@@ -131,20 +160,7 @@ internal fun FreeTurnVkDialog(onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(enabled = !clearing && (!web || trustedPage), onClick = {
-                val data = if (web) {
-                    vkCookieHosts.asSequence().mapNotNull { host ->
-                        val cookies = jar.getCookie("https://$host/").orEmpty()
-                        FreeTurnVkSession.parse(cookies, view?.settings?.userAgentString.orEmpty())
-                    }.firstOrNull()
-                } else FreeTurnVkSession.parse(input.trim(), "")
-                input = ""
-                message = when {
-                    data == null -> "Сессия VK не найдена или имеет неверный формат"
-                    !FreeTurnVkSession.save(context, data) -> "Не удалось сохранить сессию. Отключите FreeTurn и повторите."
-                    else -> { finish(); null }
-                }
-            }) { Text("Сохранить сессию") }
+            if (!web) TextButton(enabled = !clearing, onClick = ::save) { Text("Сохранить сессию") }
         },
         dismissButton = {
             TextButton(enabled = !clearing, onClick = {

@@ -41,11 +41,27 @@ class FreeTurnProfileTest {
     """.trimIndent()
 
     @Test fun vkLoginAllowsOnlyKnownHttpsOrigins() {
-        assertTrue(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru/account/"))
+        for (host in listOf("id.vk.ru", "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "login.vk.com", "oauth.vk.com")) {
+            assertTrue(com.onetapvpn.ui.allowedVkLogin("https://$host/account/"))
+        }
         assertFalse(com.onetapvpn.ui.allowedVkLogin("http://id.vk.ru/account/"))
         assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru.example.com/account/"))
         assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru@example.com/account/"))
         assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru:8080/account/"))
+    }
+
+    @Test fun vkSessionMergesDomainsAndAcceptsSdkJson() {
+        val session = FreeTurnVkSession.merge(
+            listOf("remixsid=; locale=en", "remixnsid=second; companion=abc==", "remixsid=first; locale=en"),
+            "synthetic-agent"
+        )
+        assertEquals("locale=en; remixnsid=second; companion=abc==; remixsid=first", session?.cookies)
+        assertEquals("synthetic-agent", session?.userAgent)
+        val json = """{"cookies":"remixnsid=synthetic; theme=dark","ua":"example-agent"}"""
+        assertEquals("remixnsid=synthetic; theme=dark", FreeTurnVkSession.parse(json)?.cookies)
+        assertEquals("example-agent", FreeTurnVkSession.parse(json)?.userAgent)
+        assertNull(FreeTurnVkSession.parse("""{"cookies":"theme=dark"}"""))
+        assertNull(FreeTurnVkSession.parse("""{"cookies":["remixsid=synthetic"]}"""))
     }
 
     @Test fun vkSessionImportRequiresAValidCookieHeader() {

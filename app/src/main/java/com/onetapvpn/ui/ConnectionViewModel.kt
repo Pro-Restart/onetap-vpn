@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
+import com.onetapvpn.parser.SubscriptionError
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.SubscriptionImporter
 import com.onetapvpn.profiles.AndroidProfileCatalogStore
@@ -136,18 +137,18 @@ internal class ConnectionScreenState(
         }
     }
 
-    fun import(open: () -> InputStream?) {
+    fun import(httpConfirmed: Boolean = false, onHttpConfirmation: (() -> Unit)? = null, open: () -> InputStream?) {
         // A file-picker result may arrive while a new process is restoring the catalog.
         if (loadingCatalog) {
-            storageOperations.trySend { import(open) }
+            storageOperations.trySend { import(httpConfirmed, onHttpConfirmation, open) }
             return
         }
         if (!canChangeCatalog) return
-        runImport("Не удалось прочитать файл", subscription = false) {
+        runImport("Не удалось прочитать файл", subscription = false, onHttpConfirmation = onHttpConfirmation) {
             val stream = open() ?: throw IOException()
-            val content = readProfileText(stream)
+            val content = readProfileBytes(stream)
             coroutineContext.ensureActive()
-            LinkParser.parseWithReport(content)
+            subscriptionImporter.loadFile(content, httpConfirmed)
         }
     }
 
@@ -173,6 +174,7 @@ internal class ConnectionScreenState(
     private fun runImport(
         failureMessage: String,
         subscription: Boolean,
+        onHttpConfirmation: (() -> Unit)? = null,
         read: suspend () -> LinkParser.ImportReport
     ) {
         cancelImport()
@@ -193,7 +195,7 @@ internal class ConnectionScreenState(
                     else "Распознано профилей: ${report.profiles.size}"
                 val details = buildList {
                     add(count)
-                    if (subscription && report.unrecognized > 0) add("Не распознано: ${report.unrecognized}")
+                    if (report.unrecognized > 0) add("Не распознано: ${report.unrecognized}")
                     report.freeTurnErrors.groupingBy { it }.eachCount().forEach { (error, total) ->
                         add("${error.message} ($total)")
                     }
@@ -205,6 +207,7 @@ internal class ConnectionScreenState(
             } catch (failure: SubscriptionFailure) {
                 ensureActive()
                 message = failure.reason.message
+                if (failure.reason == SubscriptionError.HTTP_CONFIRMATION_REQUIRED) onHttpConfirmation?.invoke()
             } catch (_: ProfileFileTooLarge) {
                 ensureActive()
                 message = "Размер файла превышает 1 МиБ"
@@ -224,7 +227,9 @@ internal class ProfileFileTooLarge : IOException()
 internal fun shouldRequestNotificationPermission(sdk: Int, granted: Boolean): Boolean =
     sdk >= 33 && !granted
 
-internal suspend fun readProfileText(stream: InputStream): String = stream.use { input ->
+internal suspend fun readProfileText(stream: InputStream): String = readProfileBytes(stream).toString(Charsets.UTF_8)
+
+private suspend fun readProfileBytes(stream: InputStream): ByteArray = stream.use { input ->
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
@@ -240,5 +245,5 @@ internal suspend fun readProfileText(stream: InputStream): String = stream.use {
         }
         if (output.size() > MAX_PROFILE_BYTES) throw ProfileFileTooLarge()
     }
-    output.toString(Charsets.UTF_8.name())
+    output.toByteArray()
 }
