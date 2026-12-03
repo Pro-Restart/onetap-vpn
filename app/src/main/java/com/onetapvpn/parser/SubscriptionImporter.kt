@@ -1,7 +1,5 @@
 package com.onetapvpn.parser
 
-import com.onetapvpn.model.ServerProfile
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -12,14 +10,11 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.zip.GZIPInputStream
-import java.util.zip.InflaterInputStream
 import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.apache.hc.core5.http.HttpVersion
@@ -29,11 +24,9 @@ import org.apache.hc.core5.http.message.BasicClassicHttpRequest
 
 internal fun subscriptionUri(input: String): URI {
     return try {
-        val parsed = URI(input.trim().removePrefix("\uFEFF").trimStart())
-        // Fragments are local to the URL and must not be sent to the server.
-        val uri = URI(parsed.toASCIIString().substringBefore('#'))
+        val uri = URI(input.trim()).let { URI(it.toASCIIString()) }
         require(uri.scheme.equals("https", true) || uri.scheme.equals("http", true))
-        require(!uri.host.isNullOrEmpty() && uri.rawUserInfo == null)
+        require(!uri.host.isNullOrEmpty() && uri.rawUserInfo == null && uri.rawFragment == null)
         require(uri.port == -1 || uri.port in 1..65535)
         require(uri.rawAuthority?.endsWith(':') != true)
         uri
@@ -44,7 +37,7 @@ internal fun subscriptionUri(input: String): URI {
 
 internal sealed interface SubscriptionExchange {
     class Redirect(val location: String) : SubscriptionExchange
-    class Body(val bytes: ByteArray, val metadata: SubscriptionResponseMetadata) : SubscriptionExchange
+    class Body(val bytes: ByteArray) : SubscriptionExchange
 }
 
 internal fun interface SubscriptionTransport {
@@ -55,44 +48,6 @@ internal class SubscriptionImporter(
     private val transport: SubscriptionTransport = NetworkSubscriptionTransport,
     private val timeoutMillis: Long = 20_000
 ) {
-    suspend fun loadFile(content: String, confirmHttp: suspend () -> Boolean): LinkParser.ImportReport {
-        val profiles = mutableListOf<ServerProfile>()
-        val freeTurnErrors = mutableListOf<FreeTurnImportError>()
-        val warnings = mutableSetOf<SingboxWarning>()
-        val errors = mutableSetOf<SingboxLinkError>()
-        val subscriptionErrorMessages = mutableListOf<String>()
-        var unrecognized = 0
-        var httpConfirmed: Boolean? = null
-
-        for (raw in content.lineSequence()) {
-            currentCoroutineContext().ensureActive()
-            val line = raw.trim().removePrefix("\uFEFF").trimStart()
-            if (line.isEmpty() || line.startsWith('#')) continue
-            val cleartext = line.startsWith("http://", ignoreCase = true)
-            val httpsSubscription = line.startsWith("https://", ignoreCase = true) &&
-                !FreeTurnLinkParser.isBareCall(line)
-            val report = if (cleartext || httpsSubscription) {
-                try {
-                    // Validate before asking for consent and before issuing a network request.
-                    subscriptionUri(line)
-                    if (cleartext && httpConfirmed == null) httpConfirmed = confirmHttp()
-                    load(line, httpConfirmed == true)
-                } catch (failure: SubscriptionFailure) {
-                    subscriptionErrorMessages.add(failure.message)
-                    continue
-                }
-            } else {
-                LinkParser.parseWithReport(line)
-            }
-            profiles.addAll(report.profiles)
-            freeTurnErrors.addAll(report.freeTurnErrors)
-            warnings.addAll(report.singboxWarnings)
-            errors.addAll(report.singboxErrors)
-            unrecognized += report.unrecognized
-        }
-        return LinkParser.ImportReport(profiles, freeTurnErrors, unrecognized, warnings, errors, subscriptionErrorMessages)
-    }
-
     suspend fun load(input: String, httpConfirmed: Boolean): LinkParser.ImportReport {
         val initial = subscriptionUri(input)
         if (initial.scheme.equals("http", true) && !httpConfirmed) {
@@ -112,11 +67,41 @@ internal class SubscriptionImporter(
         }
     }
 
+    suspend fun loadFile(bytes: ByteArray, httpConfirmed: Boolean = false): LinkParser.ImportReport {
+        val parts = subscriptionParts(bytes)
+        if (!httpConfirmed && parts.filterIsInstance<SubscriptionPart.Links>().any { part ->
+                part.entries.any { it.trim().startsWith("http://", true) && !FreeTurnLinkParser.isBareCall(it.trim()) }
+            }) throw SubscriptionFailure(SubscriptionError.HTTP_CONFIRMATION_REQUIRED)
+
+        return withTimeoutOrNull(timeoutMillis) {
+            val result = ImportAccumulator()
+            var failure: SubscriptionFailure? = null
+            for (part in parts) when (part) {
+                is SubscriptionPart.Yaml -> result.append(part.report)
+                is SubscriptionPart.Links -> for (entry in part.entries) {
+                    val link = entry.trim()
+                    if (isSubscriptionUrl(link) && !FreeTurnLinkParser.isBareCall(link)) {
+                        try {
+                            result.append(load(link, httpConfirmed))
+                        } catch (error: SubscriptionFailure) {
+                            failure = failure ?: error
+                            result.reject()
+                        }
+                    } else {
+                        result.append(LinkParser.parseSubscription(sequenceOf(link), result.size))
+                    }
+                }
+            }
+            if (result.size == 0) failure?.let { throw it }
+            result.result()
+        } ?: throw SubscriptionFailure(SubscriptionError.TIMEOUT)
+    }
+
     private suspend fun download(initial: URI): LinkParser.ImportReport {
         var uri = initial
         repeat(4) { hop ->
             when (val response = transport.get(uri)) {
-                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes, metadata = response.metadata)
+                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes)
                 is SubscriptionExchange.Redirect -> {
                     if (hop == 3) throw SubscriptionFailure(SubscriptionError.REDIRECT)
                     val next = try {
@@ -138,9 +123,6 @@ internal class SubscriptionImporter(
 private val URI.effectivePort get() = if (port >= 0) port else if (scheme.equals("https", true)) 443 else 80
 private const val CONNECT_TIMEOUT = 5_000
 private const val READ_TIMEOUT = 10_000
-private const val SUBSCRIPTION_USER_AGENT = "sing-box/1.14.4"
-private const val SUBSCRIPTION_ACCEPT = "text/plain, */*"
-private const val SUBSCRIPTION_ACCEPT_ENCODING = "gzip, deflate"
 
 private object NetworkSubscriptionTransport : SubscriptionTransport {
     override suspend fun get(uri: URI): SubscriptionExchange =
@@ -168,20 +150,14 @@ private class HttpsRequest(uri: URI) : SubscriptionRequest {
         readTimeout = READ_TIMEOUT
         instanceFollowRedirects = false
         useCaches = false
-        setRequestProperty("User-Agent", SUBSCRIPTION_USER_AGENT)
-        setRequestProperty("Accept", SUBSCRIPTION_ACCEPT)
-        // Android leaves decoding to the caller when Accept-Encoding is set explicitly.
-        setRequestProperty("Accept-Encoding", SUBSCRIPTION_ACCEPT_ENCODING)
+        setRequestProperty("Accept-Encoding", "gzip")
         setRequestProperty("Connection", "close")
     }
 
     override fun execute(): SubscriptionExchange = subscriptionResponse(
-        code = connection.responseCode,
-        location = connection.getHeaderField("Location"),
-        contentType = connection.getHeaderField("Content-Type"),
-        contentEncoding = connection.getHeaderField("Content-Encoding")
+        connection.responseCode, connection.getHeaderField("Location")
     ) {
-        connection.inputStream
+        readSubscriptionBody(connection.inputStream, connection.getHeaderField("Content-Encoding"))
     }
 
     override fun close() { connection.disconnect() }
@@ -200,40 +176,24 @@ private class HttpRequest(private val uri: URI) : SubscriptionRequest {
         val request = BasicClassicHttpRequest("GET", path).apply {
             version = HttpVersion.HTTP_1_1
             setHeader("Host", uri.rawAuthority)
-            setHeader("User-Agent", SUBSCRIPTION_USER_AGENT)
-            setHeader("Accept", SUBSCRIPTION_ACCEPT)
-            setHeader("Accept-Encoding", SUBSCRIPTION_ACCEPT_ENCODING)
+            setHeader("Accept-Encoding", "gzip")
             setHeader("Connection", "close")
         }
         connection.sendRequestHeader(request)
         connection.flush()
         val response = connection.receiveResponseHeader()
-        return subscriptionResponse(
-            code = response.code,
-            location = response.getFirstHeader("Location")?.value,
-            contentType = response.getFirstHeader("Content-Type")?.value,
-            contentEncoding = response.getFirstHeader("Content-Encoding")?.value
-        ) {
+        return subscriptionResponse(response.code, response.getFirstHeader("Location")?.value) {
             connection.receiveResponseEntity(response)
-            response.entity.content
+            readSubscriptionBody(response.entity.content, response.entity.contentEncoding)
         }
     }
 
     override fun close() { socket.close() }
 }
 
-private inline fun subscriptionResponse(
-    code: Int,
-    location: String?,
-    contentType: String?,
-    contentEncoding: String?,
-    body: () -> InputStream
-): SubscriptionExchange =
+private inline fun subscriptionResponse(code: Int, location: String?, body: () -> ByteArray): SubscriptionExchange =
     when (code) {
-        in 200..299 -> SubscriptionExchange.Body(
-            if (code == 204 || code == 205) byteArrayOf() else readSubscriptionBody(body(), contentEncoding),
-            SubscriptionResponseMetadata(code, contentType, contentEncoding)
-        )
+        in 200..299 -> SubscriptionExchange.Body(if (code == 204 || code == 205) byteArrayOf() else body())
         301, 302, 303, 307, 308 -> SubscriptionExchange.Redirect(
             location?.takeIf { it.isNotBlank() } ?: throw SubscriptionFailure(SubscriptionError.REDIRECT)
         )
@@ -246,25 +206,14 @@ internal fun readSubscriptionBody(
     encoding: String?,
     limit: Int = MAX_SUBSCRIPTION_BYTES
 ): ByteArray {
-    // Closing an unfinished Apache entity may drain it. The request closes the socket instead.
-    val source = BufferedInputStream(object : FilterInputStream(input) {
-        override fun close() = Unit
-    })
-    val decoded = when (val coding = encoding?.trim()?.lowercase().orEmpty()) {
-        "gzip", "x-gzip" -> GZIPInputStream(source)
-        "deflate" -> InflaterInputStream(source)
-        else -> {
-            source.mark(2)
-            val gzip = source.read() == 0x1f && source.read() == 0x8b
-            source.reset()
-            when {
-                gzip -> GZIPInputStream(source)
-                coding.isEmpty() || coding == "identity" -> source
-                else -> throw IOException()
-            }
-        }
+    val decoded = when (encoding?.trim()?.lowercase()) {
+        null, "", "identity" -> input
+        "gzip" -> GZIPInputStream(object : FilterInputStream(input) {
+            override fun close() = Unit
+        })
+        else -> throw IOException()
     }
-    decoded.use {
+    try {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
@@ -280,5 +229,8 @@ internal fun readSubscriptionBody(
             if (count > limit - output.size()) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
             output.write(buffer, 0, count)
         }
+    } finally {
+        // Closing an unfinished Apache entity may drain it. The request closes the socket instead.
+        if (decoded !== input) runCatching { decoded.close() }
     }
 }

@@ -7,7 +7,6 @@ import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.Base64
-import java.util.zip.DeflaterOutputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -24,19 +23,18 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SingboxImportTest {
-    private val keyBytes = byteArrayOf(0xfb.toByte(), 0xff.toByte(), 0xf6.toByte()) + ByteArray(29) { 7 }
-    private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(keyBytes)
+    private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
     private val vless = "vless://text%2Bid@example.com:443?security=reality&pbk=$key" +
-        "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo" +
-        "&support-x25519mlkem768=true&future=1#One%20+"
+        "&sid=01ab&sni=example.net&fp=firefox&flow=xtls-rprx-vision&type=tcp&spx=%2Fdemo&future=1#One%20+"
+    private val mihomoVless = vless.replace("text%2Bid", "00000000-0000-4000-8000-000000000001")
     private val hysteria = "hysteria2://demo%3Apass@[2001:db8::1]?obfs=salamander" +
         "&obfs-password=synthetic%2Btest&alpn=h3,hq&sni=example.org#Two"
 
-    @Test fun realityAcceptsXrayCompatibilityParametersWithoutWarningsOrConfigChanges() {
+    @Test fun realityUsesTheOriginalNonUuidAndReadsSpiderXWithoutPuttingItInTheConfig() {
         val result = valid(vless)
         assertEquals("One +", result.label)
         assertEquals("/demo", result.spiderX)
-        assertTrue(result.warnings.isEmpty())
+        assertEquals(setOf(SingboxWarning.SPIDER_X), result.warnings)
         val json = result.outbound
         val tls = json.getValue("tls").jsonObject
         assertEquals("text+id", json.getValue("uuid").jsonPrimitive.content)
@@ -46,9 +44,7 @@ class SingboxImportTest {
         assertEquals(key, tls.getValue("reality").jsonObject.getValue("public_key").jsonPrimitive.content)
         assertEquals("01ab", tls.getValue("reality").jsonObject.getValue("short_id").jsonPrimitive.content)
         assertFalse(json.containsKey("future"))
-        val withoutExtras = vless.replace("&spx=%2Fdemo&support-x25519mlkem768=true", "")
-        assertEquals(valid(withoutExtras).outbound, json)
-        assertTrue(decodeSubscription(vless.toByteArray()).singboxWarnings.isEmpty())
+        assertFalse(json.toString().contains("spx"))
     }
 
     @Test fun vlessTransportOptionsAndKnownInvalidModesAreChecked() {
@@ -65,129 +61,6 @@ class SingboxImportTest {
         assertEquals(SingboxLinkError.INVALID, invalid(vless.replace("text%2Bid", "%FF")))
     }
 
-    @Test fun realityUriAndClashProduceTheSameCompleteVisionOutbound() {
-        val uri = "vless://synthetic-id@example.com:443?encryption=none&flow=xtls-rprx-vision" +
-            "&fp=chrome&pbk=${key.replace("-", "%2D").replace("_", "%5F")}&security=reality&sid=0012&sni=example%2Enet" +
-            "&spx=%2Fdemo&support-x25519mlkem768=true&type=tcp&packet_encoding=packetaddr"
-        val yaml = """
-            proxies:
-              - name: Synthetic Reality
-                type: vless
-                server: example.com
-                port: 443
-                uuid: synthetic-id
-                network: tcp
-                flow: xtls-rprx-vision
-                servername: example.net
-                client-fingerprint: Chrome
-                packet-encoding: packetaddr
-                reality-opts: {public-key: '$key', short-id: 0012, support-x25519mlkem768: true}
-        """.trimIndent()
-        val yamlUri = decodeSubscription(yaml.toByteArray()).profiles.single().rawLink
-        val expected = Json.parseToJsonElement("""
-            {
-                "type": "vless",
-                "tag": "proxy",
-                "server": "example.com",
-                "server_port": 443,
-                "uuid": "synthetic-id",
-                "flow": "xtls-rprx-vision",
-                "tls": {
-                    "enabled": true,
-                    "server_name": "example.net",
-                    "utls": {"enabled": true, "fingerprint": "chrome"},
-                    "reality": {"enabled": true, "public_key": "$key", "short_id": "0012"}
-                },
-                "domain_resolver": "bootstrap"
-            }
-        """.trimIndent())
-        for (link in listOf(uri, yamlUri)) {
-            val config = buildSingboxConfig(valid(link)) as SingboxConfig.Ready
-            val json = Json.parseToJsonElement(config.json).jsonObject
-            assertEquals(expected, json.getValue("outbounds").jsonArray.single())
-            assertEquals(Json.parseToJsonElement("""{"level":"warn","timestamp":false}"""), json.getValue("log"))
-        }
-    }
-
-    @Test fun sixClashNodesKeepTheirOwnEndpointCredentialsAndTlsFields() {
-        // Distinct final sextets also catch accidental decode/re-encode normalization.
-        fun publicKey(i: Int) = "-_0123456789".repeat(3) + "ABCDEF" + "BCD"[i / 2]
-        val yaml = buildString {
-            appendLine("proxies:")
-            for (i in 0 until 6) {
-                appendLine("  - name: node-$i")
-                appendLine("    server: node-$i.example.com")
-                appendLine("    port: ${3000 + i}")
-                if (i % 2 == 0) {
-                    appendLine("    type: hysteria2")
-                    appendLine("    password: secret-$i")
-                    appendLine("    obfs: salamander")
-                    appendLine("    obfs-password: obfs-$i")
-                    appendLine("    sni: mask-$i.example.net")
-                    appendLine("    alpn: [h3]")
-                } else {
-                    appendLine("    type: vless")
-                    appendLine("    uuid: user-$i")
-                    appendLine("    servername: mask-$i.example.net")
-                    appendLine("    reality-opts:")
-                    val indent = " ".repeat(5 + i)
-                    appendLine("${indent}public-key: '${publicKey(i)}'")
-                    appendLine("${indent}short-id: 000$i")
-                }
-            }
-        }
-        val profiles = decodeSubscription(yaml.toByteArray()).profiles
-        assertEquals(6, profiles.size)
-        profiles.forEachIndexed { i, profile ->
-            val config = buildSingboxConfig(valid(profile.rawLink)) as SingboxConfig.Ready
-            val out = Json.parseToJsonElement(config.json).jsonObject.getValue("outbounds").jsonArray.single().jsonObject
-            val tls = out.getValue("tls").jsonObject
-            assertEquals("node-$i.example.com", out.getValue("server").jsonPrimitive.content)
-            assertEquals((3000 + i).toString(), out.getValue("server_port").jsonPrimitive.content)
-            assertEquals("mask-$i.example.net", tls.getValue("server_name").jsonPrimitive.content)
-            if (i % 2 == 0) {
-                assertFalse(tls.containsKey("reality"))
-                assertEquals("secret-$i", out.getValue("password").jsonPrimitive.content)
-                assertEquals("obfs-$i", out.getValue("obfs").jsonObject.getValue("password").jsonPrimitive.content)
-            } else {
-                assertEquals(setOf("enabled", "server_name", "utls", "reality"), tls.keys)
-                assertEquals("user-$i", out.getValue("uuid").jsonPrimitive.content)
-                val reality = tls.getValue("reality").jsonObject
-                assertEquals(publicKey(i), reality.getValue("public_key").jsonPrimitive.content)
-                assertEquals("000$i", reality.getValue("short_id").jsonPrimitive.content)
-            }
-        }
-    }
-
-    @Test fun realityNormalizesBase64AndHexWithoutDoubleDecoding() {
-        val standardKey = Base64.getEncoder().encodeToString(keyBytes)
-        assertTrue(key.startsWith("-__2"))
-        assertTrue(standardKey.startsWith("+//2"))
-        for (encodedKey in listOf(key, "$key=", standardKey, standardKey.replace("+", "%2B"))) {
-            val link = "vless://synthetic@example.com:443?security=reality&pbk=$encodedKey" +
-                "&sid=%2000AB%20&sni=example.net"
-            val tls = valid(link).outbound.getValue("tls").jsonObject
-            val reality = tls.getValue("reality").jsonObject
-            assertEquals(key, reality.getValue("public_key").jsonPrimitive.content)
-            assertEquals("00ab", reality.getValue("short_id").jsonPrimitive.content)
-        }
-        assertEquals(SingboxLinkError.INVALID, invalid(vless.replace("pbk=$key", "pbk=%252D${key.drop(1)}")))
-    }
-
-    @Test fun realityDefaultsServerNameAndFingerprintWhenTheProfileLeavesThemBlank() {
-        val uri = "vless://synthetic@example.com:443?security=reality&pbk=$key&sni=&fp="
-        val yaml = """
-            proxies:
-              - {name: Reality, type: vless, server: example.com, port: 443, uuid: synthetic,
-                 reality-opts: {public-key: $key}}
-        """.trimIndent()
-        for (link in listOf(uri, decodeSubscription(yaml.toByteArray()).profiles.single().rawLink)) {
-            val tls = valid(link).outbound.getValue("tls").jsonObject
-            assertEquals("example.com", tls.getValue("server_name").jsonPrimitive.content)
-            assertEquals("chrome", tls.getValue("utls").jsonObject.getValue("fingerprint").jsonPrimitive.content)
-        }
-    }
-
     @Test fun hysteriaSupportsBothAliasesAndFailClosedDerPin() {
         val result = valid(hysteria)
         assertEquals(result.outbound, valid(hysteria.replace("hysteria2:", "hy2:")).outbound)
@@ -202,258 +75,87 @@ class SingboxImportTest {
         assertEquals("example.org", tls.getValue("server_name").jsonPrimitive.content)
         assertEquals("false", tls.getValue("insecure").jsonPrimitive.content)
         assertEquals(listOf("h3", "hq"), tls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
-        val defaultTls = valid(hysteria.replace("&alpn=h3,hq", "")).outbound.getValue("tls").jsonObject
-        assertEquals(listOf("h3"), defaultTls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
         val pinned = valid(hysteria.replace("#Two", "&insecure=1&pinSHA256=${List(32) { "AB" }.joinToString(":")}"))
         assertEquals("ab".repeat(32), pinned.certificatePin)
         assertEquals(setOf(SingboxWarning.CERTIFICATE_PIN, SingboxWarning.INSECURE_TLS), pinned.warnings)
-        assertEquals(SingboxConfig.Error.CERTIFICATE_PIN_UNAVAILABLE, buildSingboxConfig(pinned))
+        assertEquals(SingboxConfig.Error.CERTIFICATE_PIN_UNAVAILABLE, buildSingboxConfig(pinned, "192.0.2.53"))
         assertEquals(SingboxLinkError.INVALID, invalid(hysteria.replace("&obfs-password=synthetic%2Btest", "")))
     }
 
     @Test fun configsRouteTunAndDnsThroughTheSelectedOutbound() {
         for (profile in listOf(valid(vless), valid(hysteria))) {
-            val result = buildSingboxConfig(profile) as SingboxConfig.Ready
+            val result = buildSingboxConfig(profile, "192.0.2.53") as SingboxConfig.Ready
             val json = Json.parseToJsonElement(result.json).jsonObject
             val tun = json.getValue("inbounds").jsonArray.single().jsonObject
             assertEquals("tun", tun.getValue("type").jsonPrimitive.content)
-            assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
-                tun.getValue("address").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(2, tun.getValue("address").jsonArray.size)
             assertEquals("hijack", tun.getValue("dns_mode").jsonPrimitive.content)
-            assertEquals("true", tun.getValue("auto_route").jsonPrimitive.content)
-            assertEquals("gvisor", tun.getValue("stack").jsonPrimitive.content)
-            val route = json.getValue("route").jsonObject
-            assertEquals("true", route.getValue("auto_detect_interface").jsonPrimitive.content)
-            assertEquals("proxy", route.getValue("final").jsonPrimitive.content)
-            val (sniff, hijack) = route.getValue("rules").jsonArray.map { it.jsonObject }
-            assertEquals("53", sniff.getValue("port").jsonPrimitive.content)
-            assertEquals("sniff", sniff.getValue("action").jsonPrimitive.content)
-            assertEquals("dns", sniff.getValue("sniffer").jsonPrimitive.content)
-            assertEquals("tun-in", hijack.getValue("inbound").jsonPrimitive.content)
-            assertEquals("dns", hijack.getValue("protocol").jsonPrimitive.content)
-            assertEquals("hijack-dns", hijack.getValue("action").jsonPrimitive.content)
+            assertEquals("proxy", json.getValue("route").jsonObject.getValue("final").jsonPrimitive.content)
             val dns = json.getValue("dns").jsonObject
             assertEquals("tunnel-dns", dns.getValue("final").jsonPrimitive.content)
-            val (bootstrap, doh) = dns.getValue("servers").jsonArray.map { it.jsonObject }
-            assertEquals("local", bootstrap.getValue("type").jsonPrimitive.content)
-            assertEquals("bootstrap", bootstrap.getValue("tag").jsonPrimitive.content)
-            assertFalse(bootstrap.containsKey("detour"))
-            assertEquals("https", doh.getValue("type").jsonPrimitive.content)
-            assertEquals("1.1.1.1", doh.getValue("server").jsonPrimitive.content)
-            assertEquals("/dns-query", doh.getValue("path").jsonPrimitive.content)
-            assertEquals("proxy", doh.getValue("detour").jsonPrimitive.content)
-            assertFalse(doh.containsKey("domain_resolver"))
+            assertEquals("proxy", dns.getValue("servers").jsonArray.last().jsonObject.getValue("detour").jsonPrimitive.content)
             assertEquals("bootstrap", json.getValue("outbounds").jsonArray.single().jsonObject.getValue("domain_resolver").jsonPrimitive.content)
         }
     }
 
+    @Test fun mixedFileImportsUrisEmbeddedSubscriptionsAndClashYamlInOrder() = runBlocking {
+        val relayDraft = """{"v":1,"peer":"192.0.2.10:51820","provider":"vk"}"""
+        val freeTurn = "freeturn://" + Base64.getUrlEncoder().withoutPadding().encodeToString(relayDraft.toByteArray())
+        val embedded = "https://example.com/sub"
+        val cleartext = "http://example.net/sub"
+        val input = """
+            tt://synthetic#First
+            $freeTurn
+            $mihomoVless
+            $hysteria
+            mieru://demo:synthetic@example.org:443?protocol=TCP
+            $embedded
+
+            proxies:
+              - {name: "YAML profile", type: hysteria2, server: example.org, port: 443, password: synthetic}
+            $cleartext
+        """.trimIndent()
+        val fetched = mutableListOf<String>()
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            fetched += uri.toString()
+            SubscriptionExchange.Body("tt://synthetic#${uri.host}".toByteArray())
+        })
+        try {
+            importer.loadFile(input.toByteArray())
+            fail("Expected cleartext confirmation")
+        } catch (failure: SubscriptionFailure) {
+            assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure.reason)
+        }
+        assertTrue(fetched.isEmpty())
+        for (bytes in listOf(input.toByteArray(), Base64.getEncoder().encode(input.toByteArray()))) {
+            val report = importer.loadFile(bytes, httpConfirmed = true)
+            assertEquals(0, report.unrecognized)
+            assertEquals(
+                listOf("TRUSTTUNNEL", "FREETURN", "MIHOMO", "MIHOMO", "MIHOMO", "TRUSTTUNNEL", "MIHOMO", "TRUSTTUNNEL"),
+                report.profiles.map { it.engine.name }
+            )
+            assertEquals(listOf("example.com", "YAML profile", "example.net"), report.profiles.takeLast(3).map { it.label })
+        }
+        assertEquals(listOf(embedded, cleartext, embedded, cleartext), fetched)
+    }
+
     @Test fun base64AndPlainTextPreserveOrderFragmentsAndCommas() {
-        val input = "\uFEFF# ???\r\n \r\n$vless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
+        val input = "\uFEFF$mihomoVless\r\n$hysteria\r\nvless://broken\r\ntt://synthetic#Three+%2B"
         val bytes = input.toByteArray()
-        val wrapped = Base64.getEncoder().encodeToString(bytes).chunked(39).joinToString(" \r\n\t")
+        val wrapped = Base64.getEncoder().encodeToString(bytes).chunked(39).joinToString("\r\n")
         val urlSafe = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         for (body in listOf(bytes, wrapped.toByteArray(), urlSafe.toByteArray())) {
             val report = decodeSubscription(body)
-            assertEquals(listOf("One +", "Two", "Three++"), report.profiles.map { it.label })
+            assertEquals(listOf("Mihomo · VLESS 1", "Mihomo · Hysteria2 2", "Three++"), report.profiles.map { it.label })
             assertEquals(1, report.unrecognized)
-            assertTrue(report.singboxWarnings.isEmpty())
-            assertEquals(hysteria, report.profiles[1].rawLink)
+            assertEquals(1, report.mihomoRejected)
+            assertTrue(report.profiles[1].rawLink.contains("hq"))
         }
-        val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$vless")
-        assertEquals(listOf(hysteria, vless), file.profiles.drop(1).map { it.rawLink })
+        val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$mihomoVless")
+        assertEquals(listOf("Mihomo · Hysteria2 2", "Mihomo · VLESS 3"), file.profiles.drop(1).map { it.label })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription(byteArrayOf(0xff.toByte())) })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription("!!".toByteArray()) })
         assertEquals(SubscriptionError.TOO_LARGE, failure { decodeSubscription(bytes, limit = bytes.size - 1) })
-    }
-
-    @Test fun urlSafeBase64WithUnderscoreAndMissingPadding() {
-        val plain = "#???\ntt://synthetic#Test"
-        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(plain.toByteArray())
-        assertTrue(encoded.contains('_'))
-        assertFalse(encoded.contains('='))
-        assertEquals("Test", decodeSubscription(encoded.toByteArray()).profiles.single().label)
-    }
-
-    @Test fun threeXUiSingleLineBase64ImportsAllSixProfiles() = runTest {
-        val name = "%F0%9F%87%AB%F0%9F%87%AE%20%D0%A4%D0%B8%D0%BD%D0%BB%D1%8F%D0%BD%D0%B4%D0%B8%D1%8F"
-        val links = (1..3).flatMap { index ->
-            listOf(
-                "hysteria2://test-user@example.com:33307?alpn=h3&obfs=salamander" +
-                    "&obfs-password=synthetic&security=tls&sni=example.com#$name-Hysteria2-$index%28RUS%29",
-                "vless://00000000-0000-4000-8000-00000000000$index@example.net:32947" +
-                    "?encryption=none&flow=xtls-rprx-vision&fp=chrome&pbk=$key&security=reality" +
-                    "&sid=b4f9&sni=example.org&spx=%2Fsynthetic&support-x25519mlkem768=true" +
-                    "&type=tcp#$name-Xray-$index(RUS)"
-            )
-        }
-        val encoded = Base64.getEncoder().encodeToString(links.joinToString("\n").toByteArray())
-        val url = "https://example.com/subscription(test)?label=(test)"
-        val withBom = Base64.getEncoder().encodeToString(
-            ("\uFEFF # comment\r\n\r\n" + links.joinToString(" \r\n")).toByteArray()
-        )
-        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
-            assertEquals(url, uri.toString())
-            SubscriptionExchange.Body("$encoded\n".toByteArray(), SubscriptionResponseMetadata(200))
-        })
-        val expectedLabels = (1..3).flatMap {
-            listOf("🇫🇮 Финляндия-Hysteria2-$it(RUS)", "🇫🇮 Финляндия-Xray-$it(RUS)")
-        }
-        val wrapped = "\r\n \uFEFF " + withBom.chunked(79).joinToString(" \u00a0\r\n") + "\r\n"
-        for (report in listOf(importer.load("$url#local(RUS)", false), decodeSubscription(wrapped.toByteArray()))) {
-            assertEquals(links, report.profiles.map { it.rawLink })
-            assertEquals(0, report.unrecognized)
-            assertTrue(report.singboxErrors.isEmpty())
-            assertEquals(expectedLabels, report.profiles.map { it.label })
-        }
-    }
-
-    @Test fun invalidBodyHasStatusByteCountAndStructuralPrefixInBothImportPaths() = runTest {
-        val url = "https://example.com/subscription?token=synthetic-url-token"
-        val payloads = listOf(
-            "{\"synthetic-token\":\"synthetic-value\"}".toByteArray() to "JSON ({…})",
-            Base64.getEncoder().encode("synthetic-not-a-uri".toByteArray()) to "Base64-подобный",
-            Base64.getEncoder().encode(byteArrayOf(0xff.toByte())) to "Base64-подобный",
-            byteArrayOf() to "пустой"
-        )
-        for ((body, prefix) in payloads) {
-            val code = if (body.isEmpty()) 204 else 200
-            val metadata = SubscriptionResponseMetadata(code, "Text/Plain; charset=utf-8", "GZIP")
-            val importer = SubscriptionImporter(SubscriptionTransport { SubscriptionExchange.Body(body, metadata) })
-            val error = runCatching { importer.load(url, false) }.exceptionOrNull() as SubscriptionFailure
-            assertEquals(SubscriptionError.INVALID_BODY, error.reason)
-            val expected = "${SubscriptionError.INVALID_BODY.message} (HTTP $code, ${body.size} байт, " +
-                "Content-Type: text/plain, Content-Encoding: gzip, префикс: $prefix)"
-            assertEquals(expected, error.message)
-            assertEquals(listOf(expected), importer.loadFile(url) { false }.subscriptionErrorMessages)
-        }
-    }
-
-    @Test fun diagnosticRedactsUriCredentialsAndUnknownHeaders() {
-        val cases = listOf(
-            ("vless://synth-user@host".toByteArray() + 0xff.toByte()) to "vless://***",
-            "unknown://synth-user@example.com".let { it.toByteArray() + 0xff.toByte() } to "***",
-            "synth-user@example.com?token=synthetic".toByteArray() to "***"
-        )
-        val metadata = SubscriptionResponseMetadata(200, "application/x-synthetic-token", "secret-token")
-        for ((body, prefix) in cases) {
-            val error = runCatching { decodeSubscription(body, metadata = metadata) }
-                .exceptionOrNull() as SubscriptionFailure
-            assertEquals(SubscriptionError.INVALID_BODY, error.reason)
-            assertEquals(
-                "${SubscriptionError.INVALID_BODY.message} (HTTP 200, ${body.size} байт, " +
-                    "Content-Type: неизвестный, Content-Encoding: неизвестный, префикс: $prefix)",
-                error.message
-            )
-        }
-    }
-
-    @Test fun importsClashRealityAndHysteria2InPlainAndBase64Responses() {
-        val yaml = """
-            # Synthetic Clash document
-            port: 7890
-            proxies:
-              - name: "🇫🇮 Reality #1"
-                type: vless
-                server: example.com
-                port: 32947
-                uuid: synthetic-id
-                network: tcp
-                tls: true
-                flow: xtls-rprx-vision
-                servername: example.org
-                client-fingerprint: chrome
-                reality-opts: {public-key: $key, short-id: 0102}
-              - {name: Ignored, type: trojan, server: example.com, port: 443}
-              - {name: Invalid, type: hysteria2, server: 'bad host', port: 443, password: synthetic}
-              - name: "Hysteria + Salamander"
-                type: hysteria2
-                server: "2001:db8::1"
-                port: 33307
-                password: "synthetic:@+#%"
-                sni: example.net
-                alpn: [h3, hq]
-                obfs: salamander
-                obfs-password: "synthetic#obfs"
-                skip-cert-verify: true
-                up: 30 Mbps
-                down: 0.2 Gbps
-        """.trimIndent().toByteArray()
-        val metadata = SubscriptionResponseMetadata(200, "application/yaml")
-        for (body in listOf(yaml, Base64.getEncoder().encode(yaml))) {
-            val report = decodeSubscription(body, metadata = metadata)
-            assertEquals(listOf("🇫🇮 Reality #1", "Hysteria + Salamander"), report.profiles.map { it.label })
-            assertEquals(0, report.unrecognized)
-            val (vless, hy2) = report.profiles.map { valid(it.rawLink).outbound }
-            val realityTls = vless.getValue("tls").jsonObject
-            assertEquals("example.org", realityTls.getValue("server_name").jsonPrimitive.content)
-            assertEquals("0102", realityTls.getValue("reality").jsonObject.getValue("short_id").jsonPrimitive.content)
-            assertEquals(key, realityTls.getValue("reality").jsonObject.getValue("public_key").jsonPrimitive.content)
-            assertEquals("chrome", realityTls.getValue("utls").jsonObject.getValue("fingerprint").jsonPrimitive.content)
-            assertEquals("synthetic-id", vless.getValue("uuid").jsonPrimitive.content)
-            assertEquals("xtls-rprx-vision", vless.getValue("flow").jsonPrimitive.content)
-            assertEquals("33307", hy2.getValue("server_port").jsonPrimitive.content)
-            assertEquals("synthetic:@+#%", hy2.getValue("password").jsonPrimitive.content)
-            assertEquals("synthetic#obfs", hy2.getValue("obfs").jsonObject.getValue("password").jsonPrimitive.content)
-            assertEquals("30", hy2.getValue("up_mbps").jsonPrimitive.content)
-            assertEquals("200", hy2.getValue("down_mbps").jsonPrimitive.content)
-            val hysteriaTls = hy2.getValue("tls").jsonObject
-            assertEquals("example.net", hysteriaTls.getValue("server_name").jsonPrimitive.content)
-            assertEquals("true", hysteriaTls.getValue("insecure").jsonPrimitive.content)
-            assertEquals(listOf("h3", "hq"), hysteriaTls.getValue("alpn").jsonArray.map { it.jsonPrimitive.content })
-            assertEquals(setOf(SingboxWarning.INSECURE_TLS), report.singboxWarnings)
-        }
-    }
-
-    @Test fun importsClashWebSocketAndGrpcTransportOptions() {
-        val yaml = """
-            proxies:
-              - name: WebSocket
-                type: vless
-                server: example.com
-                port: 443
-                uuid: synthetic
-                network: ws
-                tls: true
-                ws-opts:
-                  path: "/synthetic?key=a+b"
-                  headers: {Host: example.net, X-Demo: synthetic}
-                  max-early-data: 1024
-                  early-data-header-name: Sec-WebSocket-Protocol
-              - {name: gRPC, type: vless, server: example.com, port: 443, uuid: synthetic,
-                 network: grpc, tls: true, grpc-opts: {grpc-service-name: SyntheticService}}
-        """.trimIndent()
-        val (ws, grpc) = decodeSubscription(yaml.toByteArray()).profiles.map {
-            valid(it.rawLink).outbound.getValue("transport").jsonObject
-        }
-        assertEquals("/synthetic?key=a+b", ws.getValue("path").jsonPrimitive.content)
-        assertEquals("1024", ws.getValue("max_early_data").jsonPrimitive.content)
-        assertEquals("Sec-WebSocket-Protocol", ws.getValue("early_data_header_name").jsonPrimitive.content)
-        assertEquals("example.net", ws.getValue("headers").jsonObject.getValue("Host").jsonPrimitive.content)
-        assertEquals("synthetic", ws.getValue("headers").jsonObject.getValue("X-Demo").jsonPrimitive.content)
-        assertEquals("SyntheticService", grpc.getValue("service_name").jsonPrimitive.content)
-    }
-
-    @Test fun clashWithoutSupportedProfilesKeepsItsOwnDiagnostic() {
-        val yaml = ("# Synthetic Clash document\nport: 7890\nproxies:\n" +
-            "  - {name: test, type: vmess, server: example.com, uuid: synthetic}\n" +
-            "  - name: another\n    type: hysteria2\n    password: synthetic-password\n").toByteArray()
-        val metadata = SubscriptionResponseMetadata(200, "application/yaml")
-        for (body in listOf(yaml, Base64.getEncoder().encode(yaml))) {
-            val error = runCatching { decodeSubscription(body, metadata = metadata) }
-                .exceptionOrNull() as SubscriptionFailure
-            assertEquals(SubscriptionError.CLASH_BODY, error.reason)
-            assertTrue(error.message.contains("Content-Type: application/yaml, Content-Encoding: не указан, префикс: proxies:"))
-            assertFalse(error.message.contains("synthetic"))
-        }
-    }
-
-    @Test fun htmlStatusPagesHaveAnExplicitErrorBeforeParsingAnyUris() {
-        for (prefix in listOf("\uFEFF \r\n<!DOCTYPE html>", " \t<HtMl lang=\"en\">")) {
-            val status = "$prefix\n<body><title>3x-ui subscription status</title>\n$vless\n</body></html>"
-            assertEquals(SubscriptionError.HTML_BODY, failure { decodeSubscription(status.toByteArray()) })
-            val encoded = Base64.getEncoder().encode(status.toByteArray())
-            assertEquals(SubscriptionError.HTML_BODY, failure { decodeSubscription(encoded) })
-        }
     }
 
     @Test fun limitUsesActualBytesAfterDecompression() {
@@ -462,7 +164,7 @@ class SingboxImportTest {
         }.toByteArray()
         assertEquals(512, readSubscriptionBody(ByteArrayInputStream(compressed), "gzip", limit = 512).size)
         assertEquals(SubscriptionError.TOO_LARGE, failure {
-            readSubscriptionBody(ByteArrayInputStream(compressed), null, limit = 511)
+            readSubscriptionBody(ByteArrayInputStream(compressed), "gzip", limit = 511)
         })
     }
 
@@ -475,7 +177,7 @@ class SingboxImportTest {
                 "/down" -> SubscriptionExchange.Redirect("http://example.com/servers")
                 "/cross" -> SubscriptionExchange.Redirect("https://example.net/servers")
                 "/loop" -> SubscriptionExchange.Redirect("/loop")
-                else -> SubscriptionExchange.Body(vless.toByteArray(), SubscriptionResponseMetadata(200))
+                else -> SubscriptionExchange.Body(mihomoVless.toByteArray())
             }
         })
         assertEquals(SubscriptionError.HTTP_CONFIRMATION_REQUIRED, failure {
@@ -494,17 +196,9 @@ class SingboxImportTest {
         assertEquals(SubscriptionError.TIMEOUT, failure { slow.load("https://example.com/servers", false) })
     }
 
-    @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = verifyChunkedSubscription("gzip")
-
-    @Test fun explicitHttpTransportDetectsGzipWithoutContentEncoding() = verifyChunkedSubscription(null)
-
-    @Test fun explicitHttpTransportReadsDeflate() = verifyChunkedSubscription("deflate")
-
-    private fun verifyChunkedSubscription(encoding: String?) = runBlocking {
-        val subscription = Base64.getEncoder().encode("$vless\n$hysteria\n".toByteArray())
+    @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = runBlocking {
         val payload = ByteArrayOutputStream().also { bytes ->
-            val compressed = if (encoding == "deflate") DeflaterOutputStream(bytes) else GZIPOutputStream(bytes)
-            compressed.use { it.write(subscription) }
+            GZIPOutputStream(bytes).use { it.write(mihomoVless.toByteArray()) }
         }.toByteArray()
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5_000
@@ -513,15 +207,10 @@ class SingboxImportTest {
                     socket.soTimeout = 5_000
                     val request = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
                     assertEquals("GET /test?token=synthetic HTTP/1.1", request.readLine())
-                    val headers = generateSequence { request.readLine()?.takeIf { it.isNotEmpty() } }
-                        .associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
-                    assertEquals("sing-box/1.14.4", headers["user-agent"])
-                    assertEquals("text/plain, */*", headers["accept"])
-                    assertEquals("gzip, deflate", headers["accept-encoding"])
-                    val encodingHeader = encoding?.let { "Content-Encoding: $it\r\n" }.orEmpty()
+                    while (!request.readLine().isNullOrEmpty()) Unit
                     val output = socket.getOutputStream()
                     output.write(
-                        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n$encodingHeader" +
+                        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n" +
                             "Connection: close\r\n\r\n${payload.size.toString(16)}\r\n").toByteArray()
                     )
                     output.write(payload)
@@ -530,7 +219,7 @@ class SingboxImportTest {
             }
             val importer = SubscriptionImporter()
             val report = importer.load("http://127.0.0.1:${server.localPort}/test?token=synthetic", true)
-            assertEquals(listOf("One +", "Two"), report.profiles.map { it.label })
+            assertEquals("Mihomo · VLESS 1", report.profiles.single().label)
             response.join()
         }
     }

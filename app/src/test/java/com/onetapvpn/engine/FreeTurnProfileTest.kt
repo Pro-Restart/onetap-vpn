@@ -40,6 +40,92 @@ class FreeTurnProfileTest {
         PersistentKeepalive = 25
     """.trimIndent()
 
+    @Test fun freeTurnModeOverridesTheProviderWithoutChangingTheSourceProfile() {
+        val link = link("provider" to "vk", "vk" to "test_code")
+        val relay = FreeTurnLinkParser.parse(link, FreeTurnMode.RELAY) as FreeTurnImport.Valid
+        val direct = FreeTurnLinkParser.parse(link, FreeTurnMode.DIRECT) as FreeTurnImport.Valid
+        fun config(profile: FreeTurnImport.Valid) = Json.parseToJsonElement(profile.profile.coreConfig).jsonObject
+        assertEquals(JsonPrimitive("vk"), config(relay)["provider"])
+        assertEquals(listOf(JsonPrimitive("test_code")), config(relay).getValue("vk").jsonObject.getValue("links").jsonArray)
+        assertEquals(JsonPrimitive("direct"), config(direct)["provider"])
+        assertFalse(config(direct).getValue("vk").jsonObject.containsKey("links"))
+        assertEquals(config(relay)["tunnel"], config(direct)["tunnel"])
+        assertEquals(FreeTurnMode.DIRECT, parse(direct.link).mode)
+        assertEquals(FreeTurnMode.RELAY, parse(link).mode)
+        assertTrue(FreeTurnLinkParser.parse(link(), FreeTurnMode.RELAY) is FreeTurnImport.RelayDraft)
+    }
+
+    @Test fun onlyRelayRequiresVkSession() {
+        assertFalse(FreeTurnMode.RELAY.canConnect(false))
+        assertTrue(FreeTurnMode.RELAY.canConnect(true))
+        assertTrue(FreeTurnMode.DIRECT.canConnect(false))
+        assertTrue(FreeTurnMode.DIRECT.canConnect(true))
+    }
+
+    @Test fun vkDeepLinkTargetsOnlyTheOfficialApp() {
+        assertTrue(com.onetapvpn.ui.isVkAppLink("vk", "com.vkontakte.android"))
+        assertTrue(com.onetapvpn.ui.isVkAppLink("vkauthorize", null))
+        assertFalse(com.onetapvpn.ui.isVkAppLink("vk", "example.app"))
+        assertFalse(com.onetapvpn.ui.isVkAppLink("https", "com.vkontakte.android"))
+    }
+
+    @Test fun vkCookieDiagnosticNeverIncludesValuesOrUnknownKeys() {
+        assertEquals(
+            "remixsid,<other>,remixat",
+            FreeTurnVkSession.diagnosticCookieKeys("remixsid=synthetic; unknown-secret=value; remixat=test")
+        )
+    }
+
+    @Test fun vkLoginAllowsOnlyKnownHttpsOrigins() {
+        for (host in listOf("id.vk.ru", "vk.com", "m.vk.com", "id.vk.com", "vk.ru", "login.vk.com", "oauth.vk.com")) {
+            assertTrue(com.onetapvpn.ui.allowedVkLogin("https://$host/account/"))
+        }
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("http://id.vk.ru/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru.example.com/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru@example.com/account/"))
+        assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru:8080/account/"))
+    }
+
+    @Test fun vkVerificationRequiresServerSuccessAndAToken() {
+        assertTrue(VkSessionVerification.accepted("""{"type":"okay","data":{"access_token":"synthetic"}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"okay","data":{"access_token":""}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"okay","data":{}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"error","data":{"access_token":"synthetic"}}"""))
+        assertFalse(VkSessionVerification.accepted("<html>synthetic</html>"))
+    }
+
+    @Test fun vkSessionAcceptsModernAuthorizationCookieNames() {
+        for (name in listOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")) {
+            assertEquals("$name=synthetic", FreeTurnVkSession.parse("$name=synthetic")?.cookies)
+            assertNull(FreeTurnVkSession.parse("$name=; theme=dark"))
+        }
+        assertNull(FreeTurnVkSession.parse("remixlang=en; theme=dark"))
+    }
+
+    @Test fun vkSessionMergesDomainsAndAcceptsSdkJson() {
+        val session = FreeTurnVkSession.merge(
+            listOf("remixsid=; locale=en", "remixnsid=second; companion=abc==", "remixsid=first; locale=en"),
+            "synthetic-agent"
+        )
+        assertEquals("locale=en; remixnsid=second; companion=abc==; remixsid=first", session?.cookies)
+        assertEquals("synthetic-agent", session?.userAgent)
+        val json = """{"cookies":"remixnsid=synthetic; theme=dark","ua":"example-agent"}"""
+        assertEquals("remixnsid=synthetic; theme=dark", FreeTurnVkSession.parse(json)?.cookies)
+        assertEquals("example-agent", FreeTurnVkSession.parse(json)?.userAgent)
+        assertNull(FreeTurnVkSession.parse("""{"cookies":"theme=dark"}"""))
+        assertNull(FreeTurnVkSession.parse("""{"cookies":["remixsid=synthetic"]}"""))
+    }
+
+    @Test fun vkSessionImportRequiresAValidCookieHeader() {
+        val accepted = FreeTurnVkSession.parse("remixsid=synthetic; theme=dark", "example-agent")
+        assertEquals("remixsid=synthetic; theme=dark", accepted?.cookies)
+        assertEquals("example-agent", accepted?.userAgent)
+        assertNull(FreeTurnVkSession.parse("theme=dark", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=; theme=dark", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=synthetic\r\nInvalid-Header: value", ""))
+        assertNull(FreeTurnVkSession.parse("remixsid=synthetic; bad name=value", ""))
+    }
+
     @Test fun `direct profile maps routes tunnel and dns without opening a host`() {
         val profile = parse(link("peer" to "[2001:db8::10]:65535", "dns" to "plain", "dnss" to "192.0.2.53, 2001:db8::53"))
         val json = Json.parseToJsonElement(profile.coreConfig).jsonObject
@@ -51,24 +137,24 @@ class FreeTurnProfileTest {
         assertFalse(json.getValue("vk").jsonObject.containsKey("links"))
     }
 
-    @Test fun `relay sends only the join code and uses manual verification`() {
+    @Test fun `relay sends only the join code and ignores legacy captcha settings`() {
         val profile = parse(link("provider" to "vk", "vk" to "https://example.com/call/join/test_code?value=synthetic", "transport" to "tcp",
-            "wg" to tunnel.replace("MTU = 1400", "MTU = 1400\nJc = 3")))
+            "mcap" to true, "wg" to tunnel.replace("MTU = 1400", "MTU = 1400\nJc = 3")))
         val json = Json.parseToJsonElement(profile.coreConfig).jsonObject
         val vk = json.getValue("vk").jsonObject
         assertEquals(FreeTurnMode.RELAY, profile.mode)
         assertEquals(JsonPrimitive("awg"), json.getValue("tunnel").jsonObject["mode"])
         assertEquals(listOf(JsonPrimitive("test_code")), vk.getValue("links").jsonArray)
-        assertEquals(JsonPrimitive(true), vk["manualCaptcha"])
-        assertEquals(JsonPrimitive(false), vk["autoCaptcha"])
+        assertNull(vk["manualCaptcha"])
+        assertNull(vk["autoCaptcha"])
         assertFalse(profile.coreConfig.contains("example.com/call/"))
     }
 
     @Test fun `mixed import keeps order and reports unsupported FreeTurn inputs`() {
         val relay = link("provider" to "vk")
-        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()},$relay\nhttps://example.com/call/join/test_code\nvless://synthetic@example.com:443"
+        val content = "\uFEFFtt://synthetic\r\nfreeturn://!,${link()},$relay\nhttps://example.com/call/join/test_code\nvless://00000000-0000-4000-8000-000000000001@example.com:443"
         val report = LinkParser.parseWithReport(content)
-        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.XRAY_SINGBOX), report.profiles.map { it.engine })
+        assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.MIHOMO), report.profiles.map { it.engine })
         assertEquals(listOf(FreeTurnImportError.FORMAT, FreeTurnImportError.MISSING), report.freeTurnErrors)
         assertEquals("FreeTurn Direct", report.profiles[1].label)
         assertEquals("FreeTurn Relay · требуется настройка", report.profiles[2].label)

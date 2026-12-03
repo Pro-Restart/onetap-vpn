@@ -27,15 +27,22 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
-import com.onetapvpn.engine.AndroidFreeTurn
+import com.onetapvpn.engine.FreeTurnVkSession
 import com.onetapvpn.engine.displayText
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.subscriptionUri
 import com.onetapvpn.profiles.CatalogProfile
+import com.onetapvpn.update.AppRelease
+import com.onetapvpn.update.AppUpdateJob
+import com.onetapvpn.update.AppUpdates
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
@@ -45,9 +52,11 @@ class MainActivity : ComponentActivity() {
     private val pendingVpn get() = model.vpnPermission
     private val session by lazy { AppVpnService.states(applicationContext) }
 
-    private var resumed by mutableStateOf(false)
-    private var blockedCaptcha by mutableStateOf<Long?>(null)
+    private val updates by lazy { AppUpdates(applicationContext) }
+
     private class RelayDraftSelection(val entry: CatalogProfile, val draft: FreeTurnImport.RelayDraft)
+    private var confirmFileHttp by mutableStateOf<Uri?>(null)
+    private var vkAuth by mutableStateOf(false)
     private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
     private val filePicker = registerForActivityResult(
@@ -70,18 +79,45 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        readCaptchaAction(intent)
+        AppUpdateJob.schedule(applicationContext)
         setContent {
-            val captcha by AndroidFreeTurn.captcha.state.collectAsState()
             val current by produceState(session.value, session) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     session.collect { value = it }
                 }
             }
+            val update = produceState(updates.visible()) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        value = updates.visible()
+                        withContext(Dispatchers.IO) { updates.refresh() }
+                        value = updates.visible()
+                        delay(60_000)
+                    }
+                }
+            }
+            var dismissedTag by remember(update.value?.tag) { mutableStateOf<String?>(null) }
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var subscriptionDialog by remember { mutableStateOf(false) }
+                    if (vkAuth) {
+                        FreeTurnVkDialog(activityWindow = window, onDismiss = { vkAuth = false })
+                        return@Surface
+                    }
                     MainScreen(
+                        update = update.value?.takeUnless { it.tag == dismissedTag },
+                        onDownloadUpdate = { release ->
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.url))
+                                    .addCategory(Intent.CATEGORY_BROWSABLE))
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                screen.message = "Браузер недоступен"
+                            }
+                        },
+                        onSnoozeUpdate = { release ->
+                            updates.snooze(release)
+                            dismissedTag = release.tag
+                        },
                         profiles = screen.profiles,
                         selectedId = screen.selected?.id,
                         selectedProfile = screen.selected?.profile,
@@ -93,7 +129,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = current.attemptId?.takeIf { current.canDisconnect }?.let { id ->
                             { AppVpnService.stop(this, id) }
                         },
-                        onPickFile = { filePicker.launch("text/plain") },
+                        onPickFile = { filePicker.launch("*/*") },
                         onPickSubscription = { subscriptionDialog = true },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = screen::select,
@@ -104,36 +140,42 @@ class MainActivity : ComponentActivity() {
                             }
                         } else null,
                         onConnectClick = { requestConnect() },
-                        onOpenCaptcha = if (captcha?.id != null && captcha?.id == blockedCaptcha) {
-                            { blockedCaptcha = null }
-                        } else null
-                    )
-                    if (screen.awaitingFileHttpConfirmation) {
-                        AlertDialog(
-                            onDismissRequest = { screen.answerFileHttpConfirmation(false) },
-                            title = { Text("HTTP-подписки в файле") },
-                            text = { Text("URL и ответы HTTP-подписок передаются без шифрования. Загрузить их?") },
-                            confirmButton = {
-                                TextButton(onClick = { screen.answerFileHttpConfirmation(true) }) { Text("Загрузить") }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { screen.answerFileHttpConfirmation(false) }) { Text("Пропустить") }
+                        onOpenVk = { vkAuth = true },
+                        freeTurnMode = model.freeTurnMode,
+                        onFreeTurnMode = { mode ->
+                            if (model.freeTurnMode != mode && !pendingVpn.awaitingPermission) {
+                                model.freeTurnMode = mode
+                                if (current.engine == Engine.FREETURN && current.canDisconnect) requestConnect()
                             }
-                        )
-                    } else if (subscriptionDialog) {
+                        }
+                    )
+                    if (subscriptionDialog) {
                         SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
                             subscriptionDialog = false
                             screen.importSubscription(url, cleartext)
                         }
                     }
-                    captcha?.takeIf { resumed && it.id != blockedCaptcha }?.let { request ->
-                        FreeTurnCaptchaDialog(request) { AndroidFreeTurn.captcha.cancel(request.id) }
+                    confirmFileHttp?.let { uri ->
+                        AlertDialog(
+                            onDismissRequest = { confirmFileHttp = null },
+                            title = { Text("Загрузка подписок по HTTP") },
+                            text = { Text("Файл содержит URL подписок с незашифрованным соединением.") },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    confirmFileHttp = null
+                                    loadProfilesFrom(uri, httpConfirmed = true)
+                                }) { Text("Продолжить") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmFileHttp = null }) { Text("Отмена") }
+                            }
+                        )
                     }
-                    relayDraft?.takeIf { captcha == null }?.let { edit ->
+                    relayDraft?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null
                             val completed = edit.entry.profile.copy(rawLink = ready.link, label = ready.profile.mode.label)
-                            if (screen.replaceSelected(edit.entry, completed)) requestNotifications(completed)
+                            if (screen.replaceSelected(edit.entry, completed)) requestConnect()
                         }
                     }
                 }
@@ -141,33 +183,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        readCaptchaAction(intent)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        resumed = true
-        AndroidFreeTurn.activityVisible.value = true
-    }
-
-    override fun onPause() {
-        resumed = false
-        AndroidFreeTurn.activityVisible.value = false
-        super.onPause()
-    }
-
-    private fun readCaptchaAction(intent: Intent?) {
-        val request = AndroidFreeTurn.captcha.state.value
-        blockedCaptcha = request?.id?.takeIf {
-            intent?.action == AppVpnService.ACTION_CAPTCHA && intent.getLongExtra(AppVpnService.EXTRA_CAPTCHA_ID, -1L) != it
-        }
-    }
-
-    private fun loadProfilesFrom(uri: Uri) {
+    private fun loadProfilesFrom(uri: Uri, httpConfirmed: Boolean = false) {
         val resolver = applicationContext.contentResolver
-        screen.import { resolver.openInputStream(uri) }
+        screen.import(httpConfirmed, onHttpConfirmation = { confirmFileHttp = uri }) { resolver.openInputStream(uri) }
     }
 
     private fun requestConnect() {
@@ -176,10 +194,10 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Выберите профиль", Toast.LENGTH_SHORT).show()
             return
         }
-        val profile = entry.profile
+        var profile = entry.profile
 
         if (profile.engine == Engine.FREETURN) {
-            when (val imported = FreeTurnLinkParser.parse(profile.rawLink)) {
+            when (val imported = FreeTurnLinkParser.parse(profile.rawLink, model.freeTurnMode)) {
                 is FreeTurnImport.RelayDraft -> {
                     relayDraft = RelayDraftSelection(entry, imported)
                     return
@@ -188,7 +206,15 @@ class MainActivity : ComponentActivity() {
                     screen.message = imported.error.message
                     return
                 }
-                is FreeTurnImport.Valid -> Unit
+                is FreeTurnImport.Valid -> {
+                    val mode = imported.profile.mode
+                    if (!mode.canConnect(mode == FreeTurnMode.DIRECT || FreeTurnVkSession.available(applicationContext))) {
+                        screen.message = "Для FreeTurn Relay войдите в VK"
+                        vkAuth = true
+                        return
+                    }
+                    profile = profile.copy(rawLink = imported.link, label = mode.label)
+                }
             }
         }
         requestNotifications(profile)
@@ -227,6 +253,9 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun MainScreen(
+    update: AppRelease?,
+    onDownloadUpdate: (AppRelease) -> Unit,
+    onSnoozeUpdate: (AppRelease) -> Unit,
     profiles: List<CatalogProfile>,
     selectedId: UUID?,
     selectedProfile: ServerProfile?,
@@ -240,7 +269,9 @@ private fun MainScreen(
     onSelectProfile: (UUID) -> Unit,
     onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
-    onOpenCaptcha: (() -> Unit)? = null,
+    onOpenVk: () -> Unit,
+    freeTurnMode: FreeTurnMode,
+    onFreeTurnMode: (FreeTurnMode) -> Unit,
     vpnStatus: String? = null,
     onDisconnect: (() -> Unit)? = null
 ) {
@@ -258,10 +289,23 @@ private fun MainScreen(
             Text("Импортировать подписку")
         }
         if (onCancelSubscription != null) {
-            TextButton(onClick = onCancelSubscription) { Text("Отменить импорт") }
+            TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
         }
         if (onClearCatalog != null) {
             TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
+        }
+
+        update?.let { release ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(if (release.engineUpdated) "Доступно обновление (вышла новая версия движка)"
+                         else "Доступно обновление")
+                    Row {
+                        TextButton(onClick = { onDownloadUpdate(release) }) { Text("Скачать APK") }
+                        TextButton(onClick = { onSnoozeUpdate(release) }) { Text("Позже") }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -290,7 +334,19 @@ private fun MainScreen(
 
         if (onDisconnect != null) OutlinedButton(onClick = onDisconnect) { Text("Отключить") }
 
-        if (onOpenCaptcha != null) TextButton(onClick = onOpenCaptcha) { Text("Открыть ручную проверку") }
+        if (selectedProfile?.engine == Engine.FREETURN) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (mode in FreeTurnMode.entries) {
+                    FilterChip(
+                        selected = mode == freeTurnMode,
+                        enabled = canChangeCatalog,
+                        onClick = { onFreeTurnMode(mode) },
+                        label = { Text(if (mode == FreeTurnMode.RELAY) "Relay" else "Direct") }
+                    )
+                }
+            }
+        }
+        TextButton(onClick = onOpenVk) { Text("Сессия VK для FreeTurn") }
 
         Button(
             onClick = onConnectClick,

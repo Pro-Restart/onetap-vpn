@@ -10,7 +10,7 @@ OneTap VPN — Android-клиент на Kotlin и Jetpack Compose с одной
 | --- | --- |
 | TrustTunnel | Официальный Android SDK `com.adguard.trusttunnel:trusttunnel-client-android:1.1.5-rc.6` из GitHub Packages. |
 | AmneziaWG / WireGuard | Стандартная библиотека WireGuard `com.wireguard.android:tunnel:1.0.20230706`. |
-| Xray / sing-box | Заглушка. |
+| Mihomo | Локальный `app/libs/mihomo.aar` из открытой сборки v1.19.34. В сборках без AAR подключение Mihomo недоступно. |
 | FreeTurn | Официальный AAR v4.2.1 для `arm64-v8a` и `armeabi-v7a`. Direct и Relay доступны для Android-приёмки в debug-сборке. Аутентификация локального канала капчи отложена, release закрыт. [Ядро](https://github.com/hackdiaz-dev/free-turn-proxy), [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android). |
 
 ## Правила проекта

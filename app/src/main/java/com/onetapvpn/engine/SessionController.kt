@@ -1,6 +1,7 @@
 package com.onetapvpn.engine
 
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.model.Engine
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -21,7 +22,8 @@ internal data class SessionState(
     val phase: SessionPhase = SessionPhase.IDLE,
     val attemptId: Long? = null,
     val label: String? = null,
-    val failure: SessionProblem? = null
+    val failure: SessionProblem? = null,
+    val engine: Engine? = null
 ) {
     val error get() = failure?.message
     val canDisconnect get() = attemptId != null && phase in setOf(
@@ -76,7 +78,7 @@ internal class SessionController(
         internal val stopResult = CompletableDeferred<StopResult>()
     }
 
-    private class Request(val owner: Owner, val label: String) {
+    private class Request(val owner: Owner, val label: String, val engine: Engine) {
         var job: Job? = null
     }
 
@@ -129,7 +131,7 @@ internal class SessionController(
             return@enqueue
         }
         pending?.job?.cancel()
-        val request = Request(owner, profile.label)
+        val request = Request(owner, profile.label, profile.engine)
         pending = request
         request.job = scope.launch {
             try {
@@ -314,7 +316,7 @@ internal class SessionController(
 
     private fun show(attempt: Attempt, phase: SessionPhase, error: SessionProblem? = null) {
         publish(attempt.owner, SessionState(
-            phase, attempt.id, attempt.candidate.request.label, error
+            phase, attempt.id, attempt.candidate.request.label, error, attempt.candidate.request.engine
         ))
     }
 

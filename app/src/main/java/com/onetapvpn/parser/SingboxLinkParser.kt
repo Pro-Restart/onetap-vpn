@@ -1,7 +1,7 @@
 package com.onetapvpn.parser
 
 import java.net.URI
-import kotlinx.serialization.json.Json
+import java.util.Base64
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -12,6 +12,7 @@ internal enum class SingboxLinkError(val message: String) {
 }
 
 internal enum class SingboxWarning(val message: String) {
+    SPIDER_X("Параметр SpiderX распознан, но ядро sing-box его не применяет"),
     CERTIFICATE_PIN("Проверка pinSHA256 Hysteria2 недоступна в этой сборке"),
     INSECURE_TLS("В профиле Hysteria2 отключена стандартная проверка сертификата")
 }
@@ -70,22 +71,17 @@ internal object SingboxLinkParser {
         supported(flow.isEmpty() || (flow == "xtls-rprx-vision" && raw && security != "none"))
         val spiderX = query["spx"]
         val pbk = query["pbk"]
-        val sid = query["sid"].orEmpty().trim().lowercase()
+        val sid = query["sid"].orEmpty()
         require(security == "reality" || (pbk == null && query["sid"] == null && spiderX == null))
-        val realityKey = pbk?.let(::normalizeRealityKey)
         if (security == "reality") {
-            require(realityKey != null)
+            require(pbk != null && realityKey.matches(pbk) && Base64.getUrlDecoder().decode(pbk).size == 32)
             require(sid.length <= 16 && sid.length % 2 == 0 && sid.all { it in hexDigits })
         }
         if (raw) {
             supported(query["headerType"].orEmpty() in setOf("", "none"))
             supported(query["path"] == null && query["host"] == null && query["serviceName"] == null)
         }
-        supported(query["ws-headers"] == null || transport in setOf("ws", "httpupgrade"))
-        supported((query["ed"] == null && query["eh"] == null) || transport == "ws")
-        val fingerprint = query["fp"]?.takeUnless { security == "reality" && it.isBlank() }
-            ?.lowercase() ?: if (security == "reality") "chrome" else null
-        val serverName = if (security == "reality") query["sni"]?.takeIf(String::isNotBlank) ?: server else query["sni"]
+        val fingerprint = query["fp"] ?: if (security == "reality") "chrome" else null
         require(fingerprint == null || (security != "none" && fingerprint in fingerprints))
         require(security != "none" || (query["sni"] == null && query["alpn"] == null))
         val outbound = buildJsonObject {
@@ -97,7 +93,7 @@ internal object SingboxLinkParser {
             if (flow.isNotEmpty()) put("flow", flow)
             if (security != "none") put("tls", buildJsonObject {
                 put("enabled", true)
-                optional("server_name", serverName)
+                optional("server_name", query["sni"])
                 query["alpn"]?.let { put("alpn", csv(it)) }
                 if (fingerprint != null) put("utls", buildJsonObject {
                     put("enabled", true)
@@ -105,13 +101,14 @@ internal object SingboxLinkParser {
                 })
                 if (security == "reality") put("reality", buildJsonObject {
                     put("enabled", true)
-                    put("public_key", requireNotNull(realityKey))
+                    put("public_key", requireNotNull(pbk))
                     put("short_id", sid)
                 })
             })
             if (!raw) put("transport", transport(transport, query))
         }
-        return SingboxLink.Valid(label, outbound, spiderX, null, emptySet())
+        val warnings = if (spiderX != null) setOf(SingboxWarning.SPIDER_X) else emptySet()
+        return SingboxLink.Valid(label, outbound, spiderX, null, warnings)
     }
 
     private fun transport(type: String, query: Map<String, String>): JsonObject = buildJsonObject {
@@ -124,29 +121,13 @@ internal object SingboxLinkParser {
         supported(query["host"] == null || type in setOf("http", "ws", "httpupgrade"))
         optional("path", query["path"])
         optional("service_name", query["serviceName"])
-        query["ed"]?.let {
-            val bytes = it.toIntOrNull()
-            require(bytes != null && bytes >= 0)
-            put("max_early_data", bytes)
-        }
-        optional("early_data_header_name", query["eh"]?.also { require(httpToken.matches(it)) })
-        val headers = query["ws-headers"]?.let { Json.decodeFromString<Map<String, String>>(it) }
         query["host"]?.let { host ->
             require(host.isNotBlank())
             when (type) {
                 "http" -> put("host", csv(host))
-                "ws" -> require(headers?.keys.orEmpty().none { it.equals("Host", true) })
+                "ws" -> put("headers", buildJsonObject { put("Host", host) })
                 "httpupgrade" -> put("host", host)
             }
-        }
-        if (headers != null || (type == "ws" && query["host"] != null)) {
-            put("headers", buildJsonObject {
-                query["host"]?.takeIf { type == "ws" }?.let { put("Host", it) }
-                headers.orEmpty().forEach { (name, value) ->
-                    require(httpToken.matches(name) && value.none { it.isISOControl() })
-                    put(name, value)
-                }
-            })
         }
     }
 
@@ -170,13 +151,6 @@ internal object SingboxLinkParser {
             put("server", server)
             put("server_port", port)
             put("password", auth)
-            for (rate in listOf("up_mbps", "down_mbps")) {
-                query[rate]?.let {
-                    val mbps = it.toIntOrNull()
-                    require(mbps != null && mbps >= 0)
-                    put(rate, mbps)
-                }
-            }
             if (obfs != null) put("obfs", buildJsonObject {
                 put("type", obfs)
                 put("password", requireNotNull(obfsPassword))
@@ -185,7 +159,7 @@ internal object SingboxLinkParser {
                 put("enabled", true)
                 put("insecure", insecure)
                 optional("server_name", query["sni"])
-                put("alpn", csv(query["alpn"] ?: "h3"))
+                query["alpn"]?.let { put("alpn", csv(it)) }
             })
         }
         val warnings = buildSet {
@@ -226,27 +200,17 @@ internal object SingboxLinkParser {
     }
 
     private class UnsupportedLink : IllegalArgumentException()
-    private fun normalizeRealityKey(value: String): String {
-        val key = value.trim()
-        require(urlRealityKey.matches(key) || standardRealityKey.matches(key))
-        if (key.length == 43 && urlRealityKey.matches(key)) return key
-        // Accept legacy standard/padded spelling without changing any key bits.
-        return key.removeSuffix("=").replace('+', '-').replace('/', '_')
-    }
-
-    private val urlRealityKey = Regex("[A-Za-z0-9_-]{43}=?")
-    private val standardRealityKey = Regex("[A-Za-z0-9+/]{43}=?")
-    private val httpToken = Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+    private val realityKey = Regex("[A-Za-z0-9_-]{43}")
     private const val hexDigits = "0123456789abcdefABCDEF"
     private val fingerprints = setOf(
         "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
         "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk"
     )
     private val vlessKeys = setOf(
-        "security", "pbk", "sid", "sni", "fp", "flow", "type", "spx", "support-x25519mlkem768", "encryption", "alpn",
-        "headerType", "host", "path", "serviceName", "mode", "ed", "eh", "ws-headers"
+        "security", "pbk", "sid", "sni", "fp", "flow", "type", "spx", "encryption", "alpn",
+        "headerType", "host", "path", "serviceName", "mode"
     )
-    private val hysteriaKeys = setOf("obfs", "obfs-password", "alpn", "sni", "pinSHA256", "insecure", "up_mbps", "down_mbps")
+    private val hysteriaKeys = setOf("obfs", "obfs-password", "alpn", "sni", "pinSHA256", "insecure")
 }
 
 internal fun decodeUriComponent(raw: String): String = buildString(raw.length) {

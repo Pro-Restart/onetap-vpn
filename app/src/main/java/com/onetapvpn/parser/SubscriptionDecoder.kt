@@ -1,6 +1,6 @@
 package com.onetapvpn.parser
 
-import java.nio.charset.CharacterCodingException
+import com.onetapvpn.model.ServerProfile
 import java.util.Base64
 
 internal const val MAX_SUBSCRIPTION_BYTES = 1024 * 1024
@@ -12,108 +12,95 @@ internal enum class SubscriptionError(val message: String) {
     NETWORK("Не удалось загрузить подписку"),
     TIMEOUT("Время загрузки подписки истекло"),
     TOO_LARGE("Размер подписки превышает 1 МиБ"),
-    HTML_BODY("Сервер вернул HTML-страницу вместо списка серверов"),
-    CLASH_BODY("В подписке Clash/Mihomo (YAML) не удалось найти подходящие профили VLESS или Hysteria2"),
     INVALID_BODY("Ожидается список URI в UTF-8 или Base64")
 }
 
-internal class SubscriptionResponseMetadata(
-    val status: Int,
-    val contentType: String? = null,
-    val contentEncoding: String? = null
-)
+internal class SubscriptionFailure(val reason: SubscriptionError) : Exception(reason.message)
 
-internal class SubscriptionFailure(
-    val reason: SubscriptionError,
-    override val message: String = reason.message
-) : Exception(message)
-
-internal fun decodeSubscription(
-    bytes: ByteArray,
-    limit: Int = MAX_SUBSCRIPTION_BYTES,
-    metadata: SubscriptionResponseMetadata? = null
-): LinkParser.ImportReport {
-    if (bytes.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
-    fun fail(reason: SubscriptionError, prefix: String? = null): Nothing {
-        val diagnostic = bodyDiagnostic(bytes, metadata, prefix)
-        throw SubscriptionFailure(reason, "${reason.message} ($diagnostic)")
-    }
-    fun decodeText(text: String): LinkParser.ImportReport? {
-        if (text.startsWith("<html", ignoreCase = true) || text.startsWith("<!DOCTYPE", ignoreCase = true)) {
-            fail(SubscriptionError.HTML_BODY, "HTML")
-        }
-        if (ClashYamlParser.recognizes(text)) {
-            val report = LinkParser.parseSubscription(ClashYamlParser.links(text).asSequence())
-            if (report.profiles.isEmpty()) fail(SubscriptionError.CLASH_BODY, "proxies:")
-            return report
-        }
-        return if (text.hasUriLine()) LinkParser.parseSubscription(text.lineSequence()) else null
-    }
-
-    val text = utf8(bytes) ?: fail(SubscriptionError.INVALID_BODY)
-    decodeText(text)?.let { return it }
-
-    val compact = text.filterNot(Char::isWhitespace)
-    val decoder = if ('-' in compact || '_' in compact) Base64.getUrlDecoder() else Base64.getDecoder()
-    val content = try {
-        decoder.decode(compact)
-    } catch (_: IllegalArgumentException) {
-        fail(SubscriptionError.INVALID_BODY)
-    }
-    if (content.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
-    val decoded = utf8(content) ?: fail(SubscriptionError.INVALID_BODY)
-    return decodeText(decoded) ?: fail(SubscriptionError.INVALID_BODY)
+internal sealed interface SubscriptionPart {
+    class Links(val entries: List<String>) : SubscriptionPart
+    class Yaml(val report: LinkParser.ImportReport) : SubscriptionPart
 }
+
+internal fun isSubscriptionUrl(value: String): Boolean =
+    value.startsWith("http://", true) || value.startsWith("https://", true)
+
+internal fun decodeSubscription(bytes: ByteArray, limit: Int = MAX_SUBSCRIPTION_BYTES): LinkParser.ImportReport =
+    combineSubscriptionParts(subscriptionParts(bytes, limit))
+
+internal fun subscriptionParts(bytes: ByteArray, limit: Int = MAX_SUBSCRIPTION_BYTES): List<SubscriptionPart> {
+    if (bytes.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
+    val raw = utf8(bytes)
+    val text = if (raw.lineSequence().any { uriStart.containsMatchIn(it.trimStart()) } ||
+        MihomoProfiles.subscription(raw) != null) raw else {
+        val compact = raw.filterNot { it in " \t\n\r" }
+        val decoder = if ('-' in compact || '_' in compact) Base64.getUrlDecoder() else Base64.getDecoder()
+        val decoded = try {
+            decoder.decode(compact)
+        } catch (_: IllegalArgumentException) {
+            throw SubscriptionFailure(SubscriptionError.INVALID_BODY)
+        }
+        if (decoded.size > limit) throw SubscriptionFailure(SubscriptionError.TOO_LARGE)
+        utf8(decoded)
+    }
+    fun links(content: String) = SubscriptionPart.Links(LinkParser.subscriptionEntries(content).toList())
+    val lines = text.lines()
+    val firstYaml = lines.indexOfFirst { proxiesKey.containsMatchIn(it) }
+    if (firstYaml >= 0) {
+        val start = lines.indexOfFirst { it.isNotBlank() && !it.trimStart().startsWith('#') }
+        val prefixEnd = (start until firstYaml).firstOrNull { lines[it].isNotBlank() && !lines[it].trimStart().startsWith('#') &&
+            !uriStart.containsMatchIn(lines[it].trimStart()) }
+            ?: firstYaml
+        val end = (firstYaml + 1 until lines.size).firstOrNull { uriStart.containsMatchIn(lines[it]) } ?: lines.size
+        val yaml = lines.subList(prefixEnd, end).joinToString("\n")
+        return listOf(
+            links(lines.take(prefixEnd).joinToString("\n")),
+            SubscriptionPart.Yaml(yamlReport(yaml)),
+            links(lines.drop(end).joinToString("\n"))
+        )
+    }
+    MihomoProfiles.subscription(text)?.let { return listOf(SubscriptionPart.Yaml(toReport(it))) }
+    return listOf(links(text))
+}
+
+internal fun combineSubscriptionParts(parts: List<SubscriptionPart>): LinkParser.ImportReport =
+    ImportAccumulator().apply {
+        for (part in parts) append(when (part) {
+            is SubscriptionPart.Links -> LinkParser.parseSubscription(part.entries.asSequence(), size)
+            is SubscriptionPart.Yaml -> part.report
+        })
+    }.result()
+
+internal class ImportAccumulator {
+    private val profiles = mutableListOf<ServerProfile>()
+    private val errors = mutableListOf<FreeTurnImportError>()
+    private var unrecognized = 0
+    private var rejected = 0
+    val size get() = profiles.size
+
+    fun append(report: LinkParser.ImportReport) {
+        profiles.addAll(report.profiles)
+        errors.addAll(report.freeTurnErrors)
+        unrecognized += report.unrecognized
+        rejected += report.mihomoRejected
+    }
+
+    fun reject() { unrecognized++ }
+
+    fun result() = LinkParser.ImportReport(profiles, errors, unrecognized, rejected)
+}
+
+private fun yamlReport(text: String): LinkParser.ImportReport = MihomoProfiles.subscription(text)
+    ?.let(::toReport) ?: LinkParser.ImportReport(emptyList(), emptyList(), 1, 1)
+
+private fun toReport(yaml: MihomoProfiles.Subscription) =
+    LinkParser.ImportReport(yaml.proxies, emptyList(), yaml.rejected, yaml.rejected)
 
 private val uriStart = Regex("^[A-Za-z][A-Za-z0-9+.-]*://")
-private fun String.hasUriLine() = lineSequence().any { uriStart.containsMatchIn(it.trimStart()) }
-private fun Char.isLeadingBodyWhitespace() = isWhitespace() || this == '\uFEFF'
+private val proxiesKey = Regex("""^\s*(?:proxies|"proxies"|'proxies')\s*:""")
 
-private fun utf8(bytes: ByteArray): String? = try {
-    bytes.decodeToString(throwOnInvalidSequence = true).trimStart(Char::isLeadingBodyWhitespace)
-} catch (_: CharacterCodingException) {
-    null
-}
-
-private val safeUriPrefixes = listOf("hysteria2://", "hy2://", "vless://", "tt://", "freeturn://", "https://", "http://")
-private val base64Prefix = Regex("[A-Za-z0-9+/_=-]+")
-private val safeContentTypes = setOf(
-    "text/plain", "text/html", "text/xml", "application/xml", "application/xhtml+xml",
-    "application/json", "text/json", "application/yaml", "text/yaml", "application/x-yaml",
-    "text/x-yaml", "application/octet-stream", "application/gzip", "application/x-gzip"
-)
-private val safeEncodings = setOf("gzip", "x-gzip", "deflate", "identity", "br", "zstd", "compress", "x-compress")
-
-private fun bodyDiagnostic(bytes: ByteArray, metadata: SubscriptionResponseMetadata?, prefix: String?): String {
-    val status = metadata?.let { "HTTP ${it.status}, " }.orEmpty()
-    val type = safeHeaderValue(metadata?.contentType?.substringBefore(';'), safeContentTypes)
-    val encoding = safeHeaderValue(metadata?.contentEncoding, safeEncodings)
-    val structure = prefix ?: safeBodyPrefix(bytes)
-    return "$status${bytes.size} байт, Content-Type: $type, Content-Encoding: $encoding, префикс: $structure"
-}
-
-private fun safeHeaderValue(value: String?, allowed: Set<String>): String {
-    val normalized = value?.trim()?.lowercase().orEmpty()
-    return when {
-        normalized.isEmpty() -> "не указан"
-        normalized in allowed -> normalized
-        else -> "неизвестный"
-    }
-}
-
-private fun safeBodyPrefix(bytes: ByteArray): String {
-    // Emit fixed markers so that both unknown schemes and arbitrary payloads stay private.
-    val start = bytes.decodeToString(endIndex = minOf(bytes.size, 96))
-        .trimStart(Char::isLeadingBodyWhitespace).take(24)
-    val scheme = safeUriPrefixes.firstOrNull { start.startsWith(it, ignoreCase = true) }
-    return when {
-        scheme != null -> "$scheme***"
-        start.isEmpty() -> "пустой"
-        start.startsWith('{') -> "JSON ({…})"
-        start.startsWith('[') -> "JSON ([…])"
-        start.startsWith('<') -> "разметка"
-        "://" in start || '@' in start -> "***"
-        base64Prefix.matches(start.filterNot(Char::isWhitespace)) -> "Base64-подобный"
-        else -> "неизвестный"
-    }
+private fun utf8(bytes: ByteArray): String = try {
+    bytes.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
+} catch (_: java.nio.charset.CharacterCodingException) {
+    throw SubscriptionFailure(SubscriptionError.INVALID_BODY)
 }

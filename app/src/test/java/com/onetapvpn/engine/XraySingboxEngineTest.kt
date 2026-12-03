@@ -2,7 +2,6 @@ package com.onetapvpn.engine
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
-import java.util.Base64
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runCurrent
@@ -13,18 +12,6 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class XraySingboxEngineTest {
     private val link = "vless://synthetic@example.com:443"
-
-    @Test fun realityDiagnosticsContainOnlyLengthsAndFormatFlags() = runTest {
-        val messages = mutableListOf<String>()
-        val engine = XraySingboxEngine(FakeRuntime(), messages::add)
-        val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 7 })
-        engine.prepare("$link?security=reality&pbk=$key&sid=00AB&sni=example.net")
-        engine.prepare(link)
-        assertEquals(
-            listOf("Reality pbkLen=43 sidLen=4 hasSni=true hasUtls=true pbkBase64Url=true sidHex=true"),
-            messages
-        )
-    }
 
     @Test fun doNotStopTheCurrentTunnelWhenNativeLibraryOrDerPinIsUnavailable() = runTest {
         var stops = 0
@@ -59,7 +46,7 @@ class XraySingboxEngineTest {
 
     @Test fun asyncBackendEventsAreScopedToTheAttemptAndStopIsIdempotentAfterRelease() = runTest {
         val backend = FakeRuntime()
-        val prepared = XraySingboxEngine(backend).prepare(link)
+        val prepared = XraySingboxEngine(backend) { "192.0.2.53" }.prepare(link)
         val events = mutableListOf<EngineEvent>()
         prepared.connect(5) { _, event -> events.add(event) }
         assertEquals(listOf(EngineEvent.WAITING_FOR_NETWORK), events)
@@ -76,7 +63,7 @@ class XraySingboxEngineTest {
             holdStart = true
             stop = StopResult.TIMED_OUT
         }
-        val engine = XraySingboxEngine(backend)
+        val engine = XraySingboxEngine(backend) { "192.0.2.53" }
         val controller = SessionController(backgroundScope, prepare = { engine.prepare(it.rawLink) })
         val owner = controller.attach()
         controller.connect(owner, profile(link))

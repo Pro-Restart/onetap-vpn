@@ -1,0 +1,87 @@
+name: Check FreeTurn release
+
+on:
+  schedule:
+    - cron: '25 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: check-freeturn-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare releases and file an SDK update issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api repos/hackdiaz-dev/free-turn-proxy/releases/latest > "$RUNNER_TEMP/freeturn-release.json"; then
+            echo "Could not read the latest FreeTurn release from GitHub." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          release = json.loads((Path(os.environ["RUNNER_TEMP"]) / "freeturn-release.json").read_text())
+          gradle = Path("app/build.gradle.kts").read_text()
+          current = re.findall(r'^val freeTurnVersion = "([^"]+)"$', gradle, re.M)
+
+          def version(tag):
+              match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+              if match is None:
+                  raise ValueError("Expected a stable FreeTurn version in major.minor.patch format.")
+              return tuple(map(int, match.groups()))
+
+          if len(current) != 1:
+              raise SystemExit("Expected one pinned FreeTurn version in app/build.gradle.kts.")
+          tag = release["tag_name"]
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              try:
+                  newer = not release["draft"] and not release["prerelease"] and version(tag) > version(current[0])
+              except ValueError as error:
+                  summary.write(f"{error}\n")
+                  raise SystemExit(1)
+              if not newer:
+                  summary.write("No newer stable FreeTurn release.\n")
+                  raise SystemExit(0)
+
+              url = f"https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/{tag}"
+              summary.write(f"FreeTurn {current[0]} → [{tag}]({url})\n")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              title = f"Update FreeTurn SDK to {tag}"
+              issues = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--slurp",
+                   f"repos/{repo}/issues?state=all&per_page=100"], text=True
+              )
+              if any(item["title"] == title and "pull_request" not in item
+                     for page in json.loads(issues) for item in page):
+                  summary.write("An issue for this version already exists.\n")
+                  raise SystemExit(0)
+
+              body = (f"FreeTurn {tag} is available: {url}\n\n"
+                      f"The Android app currently pins {current[0]}. "
+                      "Verify the official Android AAR and SHA-256, check the SDK contract "
+                      "and verify Java/JNI isolation with Mihomo before updating the pin.")
+              result = subprocess.run(
+                  ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                  capture_output=True, text=True
+              )
+              if result.returncode:
+                  summary.write("Could not create the issue. Check the workflow's issue permissions.\n")
+                  raise SystemExit(result.returncode)
+              summary.write(result.stdout)
+          PY

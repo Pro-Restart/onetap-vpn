@@ -22,11 +22,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.MutableStateFlow
 
 internal object AndroidFreeTurn {
-    val captcha = FreeTurnCaptcha()
-    val activityVisible = MutableStateFlow(false)
 
     @Volatile private var currentHost: WeakReference<AppVpnService>? = null
 
@@ -45,6 +42,8 @@ internal object AndroidFreeTurn {
         val host = currentHost?.takeIf { it.get() != null } ?: fail(FreeTurnError.TUN)
         if (VpnService.prepare(context) != null) fail(FreeTurnError.PERMISSION)
 
+        val relay = parsed.mode == FreeTurnMode.RELAY
+        if (!parsed.mode.canConnect(!relay || FreeTurnVkSession.available(context))) fail(FreeTurnError.AUTH)
         val settings = try {
             Mobile.setLogBuffer(false)
             if (Mobile.validateConfig(parsed.coreConfig).isNotEmpty()) fail(FreeTurnError.CONFIG)
@@ -55,9 +54,9 @@ internal object AndroidFreeTurn {
         } catch (_: LinkageError) {
             fail(FreeTurnError.ABI)
         }
-        return FreeTurnEngine(parsed.mode, { events ->
-            AndroidFreeTurnRun(context, host, settings, parsed.coreConfig, events)
-        }, captcha, SystemClock::elapsedRealtime, networkAvailable = externalNetwork(context, parsed.mode == FreeTurnMode.RELAY))
+        return FreeTurnEngine({ events ->
+            AndroidFreeTurnRun(context, host, settings, parsed.coreConfig, relay, events)
+        }, SystemClock::elapsedRealtime, networkAvailable = externalNetwork(context, parsed.mode == FreeTurnMode.RELAY))
     }
 
     private fun fail(code: FreeTurnError): Nothing = throw FreeTurnFailure(code)
@@ -134,6 +133,7 @@ private class AndroidFreeTurnRun(
     private val host: WeakReference<AppVpnService>,
     private val settings: TunSettings,
     private val config: String,
+    private val relay: Boolean,
     private val onSignal: (FreeTurnSignal) -> Unit
 ) : FreeTurnRun, ServiceConnection {
     private val ready = CompletableDeferred<IBinder>()
@@ -155,7 +155,6 @@ private class AndroidFreeTurnRun(
 
         override fun failed(code: Int) = signal(FreeTurnSignal.Failed(FreeTurnError.entries.getOrElse(code) { FreeTurnError.START }))
 
-        override fun captcha(url: String, manual: Boolean) = signal(FreeTurnSignal.Captcha(url, manual))
     }
 
     override suspend fun start() {
@@ -171,7 +170,7 @@ private class AndroidFreeTurnRun(
             val service = host.get() ?: throw FreeTurnFailure(FreeTurnError.PERMISSION)
             handoffFreeTurnTun({ settings.establish(service) }) { tun ->
                 startSent = true
-                IFreeTurnWorker.Stub.asInterface(binder).start(config, tun, callbacks)
+                IFreeTurnWorker.Stub.asInterface(binder).start(config, relay, tun, callbacks)
             }
         }
     }

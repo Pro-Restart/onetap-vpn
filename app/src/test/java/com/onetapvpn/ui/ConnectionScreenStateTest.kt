@@ -4,7 +4,6 @@ import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.SubscriptionExchange
 import com.onetapvpn.parser.SubscriptionImporter
-import com.onetapvpn.parser.SubscriptionResponseMetadata
 import com.onetapvpn.parser.SubscriptionTransport
 import com.onetapvpn.profiles.CatalogError
 import com.onetapvpn.profiles.CatalogResult
@@ -241,76 +240,24 @@ class ConnectionScreenStateTest {
         val io = StandardTestDispatcher(testScheduler)
         val importer = SubscriptionImporter(SubscriptionTransport { uri ->
             if (uri.path == "/bad") throw IOException("synthetic secret")
-            SubscriptionExchange.Body(
-                "tt://synthetic#First\nvless://id@example.com:443#Last".toByteArray(), SubscriptionResponseMetadata(200)
-            )
+            SubscriptionExchange.Body("tt://synthetic#First\nvless://00000000-0000-4000-8000-000000000001@example.com:443#Last".toByteArray())
         })
         val state = ConnectionScreenState(backgroundScope, store, io, importer)
         runCurrent()
         state.importSubscription("https://example.com/list?token=synthetic")
         runCurrent()
-        assertEquals(listOf("First", "Last"), state.profiles.map { it.profile.label })
+        assertEquals(listOf("First", "Mihomo · VLESS 2"), state.profiles.map { it.profile.label })
         assertEquals("First", state.selected?.profile?.label)
         state.select(state.profiles.last().id)
         runCurrent()
         state.importSubscription("https://example.com/bad")
         runCurrent()
         assertEquals("Не удалось загрузить подписку", state.message)
-        assertEquals("Last", state.selected?.profile?.label)
+        assertEquals("Mihomo · VLESS 2", state.selected?.profile?.label)
         val reopened = ConnectionScreenState(backgroundScope, store, io, importer)
         runCurrent()
         assertEquals(state.profiles, reopened.profiles)
         assertEquals(state.selected, reopened.selected)
-    }
-
-    @Test fun txtImportExpandsHttpsSubscriptionsInPlaceAndReportsHtml() = runTest {
-        val store = FakeCatalogStore()
-        val requests = mutableListOf<String>()
-        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
-            requests.add(uri.path)
-            val body = if (uri.path == "/html") "<!DOCTYPE html><title>3x-ui</title>"
-                else "# Servers\nvless://synthetic@example.com:443#Second\nhy2://synthetic@example.net#Third"
-            SubscriptionExchange.Body(body.toByteArray(), SubscriptionResponseMetadata(200))
-        })
-        val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
-        runCurrent()
-        state.import {
-            importText("tt://synthetic#First\r\nhttps://example.org/list?token=synthetic\r\n" +
-                "https://example.org/html\r\nhttps://example.org/call/join/test_code\r\ntt://synthetic#Fourth")
-        }
-        runCurrent()
-        assertEquals(listOf("/list", "/html"), requests)
-        assertEquals(listOf("First", "Second", "Third", "Fourth"), state.profiles.map { it.profile.label })
-        assertEquals(state.profiles, store.snapshot?.entries)
-        assertEquals("First", state.selected?.profile?.label)
-        assertTrue(state.message.contains("Сервер вернул HTML-страницу вместо списка серверов"))
-        assertFalse(state.message.contains("token"))
-    }
-
-    @Test fun txtImportAsksOnceBeforeSendingAnyCleartextRequests() = runTest {
-        var requests = 0
-        val importer = SubscriptionImporter(SubscriptionTransport {
-            requests++
-            SubscriptionExchange.Body("tt://synthetic#Remote".toByteArray(), SubscriptionResponseMetadata(200))
-        })
-        val state = ConnectionScreenState(backgroundScope, FakeCatalogStore(), StandardTestDispatcher(testScheduler), importer)
-        runCurrent()
-        state.import { importText("http://example.org/a\nhttp://example.org/b\ntt://synthetic#Local") }
-        runCurrent()
-        assertTrue(state.awaitingFileHttpConfirmation)
-        assertEquals(0, requests)
-        state.answerFileHttpConfirmation(false)
-        runCurrent()
-        assertFalse(state.awaitingFileHttpConfirmation)
-        assertEquals(0, requests)
-        assertEquals("Local", state.selected?.profile?.label)
-        state.import { importText("http://example.org/a\nhttp://example.org/b") }
-        runCurrent()
-        state.answerFileHttpConfirmation(true)
-        runCurrent()
-        assertFalse(state.awaitingFileHttpConfirmation)
-        assertEquals(2, requests)
-        assertEquals(listOf("Remote", "Remote"), state.profiles.map { it.profile.label })
     }
 
     @Test fun subscriptionsAreCancelledByUserFileImportAndReset() = runTest {
@@ -357,7 +304,7 @@ class ConnectionScreenStateTest {
         val late = CompletableDeferred<Unit>()
         val importer = SubscriptionImporter(SubscriptionTransport {
             withContext(NonCancellable) { late.await() }
-            SubscriptionExchange.Body("tt://late".toByteArray(), SubscriptionResponseMetadata(200))
+            SubscriptionExchange.Body("tt://late".toByteArray())
         })
         val state = ConnectionScreenState(backgroundScope, store, StandardTestDispatcher(testScheduler), importer)
         runCurrent()

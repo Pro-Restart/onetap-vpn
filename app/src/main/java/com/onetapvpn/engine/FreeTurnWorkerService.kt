@@ -22,12 +22,12 @@ class FreeTurnWorkerService : Service() {
     private val stopping = AtomicBoolean()
 
     private val worker = object : IFreeTurnWorker.Stub() {
-        override fun start(config: String, tun: ParcelFileDescriptor, host: IFreeTurnHost) {
+        override fun start(config: String, relay: Boolean, tun: ParcelFileDescriptor, host: IFreeTurnHost) {
             if (stopping.get() || !started.compareAndSet(false, true)) {
                 tun.close()
                 return
             }
-            scope.launch { runTunnel(config, tun, host) }
+            scope.launch { runTunnel(config, relay, tun, host) }
         }
 
         override fun stop() = stopProcess()
@@ -45,7 +45,7 @@ class FreeTurnWorkerService : Service() {
         super.onDestroy()
     }
 
-    private suspend fun runTunnel(config: String, tun: ParcelFileDescriptor, host: IFreeTurnHost) {
+    private suspend fun runTunnel(config: String, relay: Boolean, tun: ParcelFileDescriptor, host: IFreeTurnHost) {
         try {
             tun.use { descriptor ->
                 val supervisor = host.asBinder()
@@ -53,7 +53,17 @@ class FreeTurnWorkerService : Service() {
                 if (stopping.get()) return
                 Mobile.setLogBuffer(false)
                 Mobile.clearLogs()
-                Mobile.setStateDir(noBackupFilesDir.resolve("freeturn").absolutePath)
+                val stateDir = FreeTurnVkSession.lockWorker(this@FreeTurnWorkerService)
+                Mobile.setStateDir(stateDir.absolutePath)
+                if (relay) {
+                    val session = FreeTurnVkSession.read(this@FreeTurnWorkerService)
+                        ?: throw FreeTurnFailure(FreeTurnError.AUTH)
+                    try {
+                        if (!Mobile.hasVKSession()) Mobile.setVKSession(session.cookies, session.userAgent)
+                    } catch (_: Exception) {
+                        throw FreeTurnFailure(FreeTurnError.AUTH)
+                    }
+                }
                 Mobile.setProtect { fd ->
                     val protected = !stopping.get() && runCatching {
                         ParcelFileDescriptor.fromFd(fd.toInt()).use(host::protect)
@@ -62,9 +72,13 @@ class FreeTurnWorkerService : Service() {
                     protected
                 }
                 Mobile.setEventSink(object : EventSink {
-                    override fun onCaptcha(url: String, manual: Boolean) {
-                        if (!stopping.get()) runCatching { host.captcha(url, manual) }
+                    override fun onVKAuthRequired() {
+                        if (!stopping.get()) {
+                            FreeTurnVkSession.invalidate(this@FreeTurnWorkerService)
+                            runCatching { host.failed(FreeTurnError.AUTH.ordinal) }
+                        }
                     }
+                    override fun onVKCookiesUpdated(cookies: String) = Unit
                     override fun onLog(level: String, message: String, timestamp: Long) = Unit
                     override fun onState(state: String, streams: Long, total: Long, error: String) = Unit
                 })
@@ -78,6 +92,11 @@ class FreeTurnWorkerService : Service() {
             }
             while (!stopping.get()) {
                 val state = Mobile.getState()
+                if (state.state == Mobile.StateAuthRequired) {
+                    FreeTurnVkSession.invalidate(this)
+                    host.failed(FreeTurnError.AUTH.ordinal)
+                    return
+                }
                 if (state.state == Mobile.StateError || state.state == Mobile.StateIdle) {
                     host.failed(FreeTurnError.NETWORK.ordinal)
                     return
@@ -88,6 +107,8 @@ class FreeTurnWorkerService : Service() {
                     sampledAt)
                 delay(200)
             }
+        } catch (failure: FreeTurnFailure) {
+            if (!stopping.get()) runCatching { host.failed(failure.code.ordinal) }
         } catch (_: Exception) {
             if (!stopping.get()) runCatching { host.failed(FreeTurnError.START.ordinal) }
         } catch (_: LinkageError) {
