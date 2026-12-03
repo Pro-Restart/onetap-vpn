@@ -19,7 +19,20 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,12 +55,14 @@ import com.onetapvpn.engine.VkSessionVerification
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.net.URI
 
-private const val vkLogin = "https://m.vk.com/"
+private const val vkLogin = "https://id.vk.ru/account/"
+private const val vkMobile = "https://m.vk.com/"
 private const val vkPackage = "com.vkontakte.android"
 private val vkAppSchemes = setOf("vk", "vkauthorize")
 private val vkCookieHosts = listOf(
@@ -82,11 +97,28 @@ private fun openVkApp(view: WebView, request: WebResourceRequest) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .setPackage(vkPackage))
         }.isSuccess
-    if (!opened) view.loadUrl(fallback ?: vkLogin)
+    if (!opened) view.loadUrl(fallback ?: vkMobile)
 }
 
 private fun diagnosticHost(url: String): String =
     android.net.Uri.parse(url).host?.lowercase()?.takeIf { it in vkLoginHosts } ?: "<other>"
+
+internal class VkAutoPickup {
+    private var lastCandidate: String? = null
+
+    fun shouldVerify(url: String?, cookies: String): Boolean {
+        if (url == null || !allowedVkLogin(url)) return false
+        val path = URI(url).path.orEmpty().lowercase()
+        if (listOf("/auth", "/login", "/restore", "/register", "/oauth").any(path::startsWith)) return false
+        val host = URI(url).host.lowercase()
+        if (host !in setOf("vk.com", "m.vk.com", "vk.ru", "m.vk.ru", "id.vk.ru", "id.vk.com")) return false
+        if (lastCandidate == cookies) return false
+        lastCandidate = cookies
+        return true
+    }
+
+    fun reset() { lastCandidate = null }
+}
 
 @Composable
 internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
@@ -99,6 +131,9 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     var clearing by remember { mutableStateOf(false) }
     var trustedPage by remember { mutableStateOf(false) }
     var pageError by remember { mutableStateOf<String?>(null) }
+    var manual by remember { mutableStateOf(false) }
+    var stored by remember { mutableStateOf(FreeTurnVkSession.read(context)) }
+    val autoPickup = remember { VkAutoPickup() }
 
     fun clearBrowser(done: () -> Unit) {
         view?.stopLoading()
@@ -120,53 +155,85 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         onDismiss()
     }
 
-    fun logout() {
+    fun logout(switchAccount: Boolean = false) {
         input = ""
-        if (FreeTurnVkSession.clear(context)) clearBrowser(onDismiss)
-        else message = "Отключите FreeTurn и повторите сброс сессии"
+        if (FreeTurnVkSession.clear(context)) {
+            stored = null
+            autoPickup.reset()
+            trustedPage = false
+            pageError = null
+            message = null
+            clearBrowser {
+                web = switchAccount
+                manual = false
+                if (!switchAccount) onDismiss()
+            }
+        } else message = "Отключите FreeTurn и повторите сброс сессии"
     }
 
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
-    var signedIn by remember { mutableStateOf(FreeTurnVkSession.available(context)) }
-
-    fun save() {
+    var committing by remember { mutableStateOf(false) }
+    var verificationJob by remember { mutableStateOf<Job?>(null) }
+    fun save(automatic: Boolean = false, page: String? = null) {
         if (saving || clearing) return
         val data = if (web) {
+            if (automatic && (page == null || !allowedVkLogin(page))) return
             jar.flush()
             val cookies = vkCookieHosts.mapNotNull { jar.getCookie("https://$it/") }
             FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty())
         } else FreeTurnVkSession.parse(input)?.let {
             if (it.userAgent.isNotBlank()) it
-            else FreeTurnVkSession.Session(it.cookies, android.webkit.WebSettings.getDefaultUserAgent(context))
+            else FreeTurnVkSession.Session(it.cookies, WebSettings.getDefaultUserAgent(context))
         }
-        input = ""
+        if (!automatic) input = ""
         if (data == null) {
-            message = "Завершите вход в VK или проверьте формат cookies"
+            if (!automatic) message = "Завершите вход в VK или проверьте формат cookies"
             return
         }
+        if (automatic && !autoPickup.shouldVerify(page, data.cookies)) return
         saving = true
         message = "Проверяем вход в VK…"
-        scope.launch {
+        verificationJob = scope.launch {
             try {
                 val verified = withContext(Dispatchers.IO) { VkSessionVerification.verify(data) }
                 if (verified == null) {
-                    message = "VK не подтвердил вход. Войдите заново и повторите сохранение."
-                } else if (withContext(Dispatchers.IO) { FreeTurnVkSession.save(context, verified) }) {
-                    signedIn = true
-                    view?.stopLoading()
-                    web = false
-                    message = null
+                    message = if (automatic) null else "VK не подтвердил вход. Войдите заново и повторите сохранение."
                 } else {
-                    signedIn = FreeTurnVkSession.available(context)
-                    message = "FreeTurn не принял сессию. Если туннель активен, отключите его и повторите."
+                    committing = true
+                    if (withContext(Dispatchers.IO) {
+                        ensureActive()
+                        FreeTurnVkSession.save(context, verified)
+                    }) {
+                        stored = verified
+                        view?.stopLoading()
+                        web = false
+                        manual = false
+                        message = null
+                    } else {
+                        stored = FreeTurnVkSession.read(context)
+                        message = "FreeTurn не принял сессию. Если туннель активен, отключите его и повторите."
+                    }
                 }
             } catch (_: IOException) {
-                message = "Не удалось проверить вход в VK. Проверьте подключение к сети."
+                message = if (automatic) null else "Не удалось проверить вход в VK. Проверьте подключение к сети."
             } finally {
+                committing = false
                 saving = false
             }
         }
+    }
+
+    fun cancelWeb() {
+        if (clearing || committing) return
+        verificationJob?.cancel()
+        view?.stopLoading()
+        web = false
+        message = null
+    }
+
+    fun checkPage(browser: WebView, page: String?) {
+        if (view === browser && web && pageError == null) save(automatic = true, page = page)
     }
 
     DisposableEffect(Unit) {
@@ -176,7 +243,16 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     }
 
     if (web) {
-        BackHandler { if (!clearing && !saving) finish() }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    view?.let { checkPage(it, it.url) }
+                    delay(1_000)
+                }
+            }
+        }
+        BackHandler(onBack = ::cancelWeb)
         DisposableEffect(activityWindow) {
             val secure = WindowManager.LayoutParams.FLAG_SECURE
             val wasSecure = activityWindow.attributes.flags and secure != 0
@@ -188,13 +264,13 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row {
-                    TextButton(enabled = !clearing && !saving && trustedPage && pageError == null, onClick = ::save) {
+                    TextButton(enabled = !clearing && !saving && trustedPage && pageError == null, onClick = { save() }) {
                         Text("Сохранить сессию")
                     }
-                    TextButton(enabled = !clearing && !saving, onClick = ::finish) { Text("Закрыть") }
+                    TextButton(enabled = !clearing && !committing, onClick = ::cancelWeb) { Text("Закрыть") }
                 }
-                TextButton(enabled = !clearing && !saving, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
-                TextButton(enabled = !clearing && !saving, onClick = { view?.loadUrl(vkLogin) }) {
+                TextButton(enabled = !clearing && !saving, onClick = { logout() }) { Text("Выйти из аккаунта ВК") }
+                TextButton(enabled = !clearing && !saving, onClick = { view?.loadUrl(vkMobile) }) {
                     Text("Открыть мобильный VK")
                 }
                 message?.let { Text(it) }
@@ -204,7 +280,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                         pageError = null
                         val browser = view
                         if (browser?.url?.let(::allowedVkLogin) == true) browser.reload()
-                        else browser?.loadUrl(vkLogin)
+                        else browser?.loadUrl(vkMobile)
                     }) { Text("Повторить") }
                 }
                 AndroidView(
@@ -261,6 +337,11 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                                 override fun onPageFinished(view: WebView, url: String) {
                                     trustedPage = pageError == null && allowedVkLogin(url)
                                     Log.d(vkAuthTag, "pageFinished host=${diagnosticHost(url)}")
+                                    checkPage(view, url)
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                                    checkPage(view, url)
                                 }
 
                                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -297,31 +378,60 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = { if (!clearing && !saving) finish() },
         properties = DialogProperties(securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn),
-        title = {
-            Column {
-                Text("Сессия VK для FreeTurn")
-                if (signedIn) Text("Выполнен вход в VK", color = Color(0xFF288448))
-                else Text("Вход не выполнен")
-            }
-        },
+        title = { Text("Сессия VK для FreeTurn") },
         text = {
             Column {
-                TextButton(enabled = !clearing && !saving, onClick = { web = true }) { Text("Войти в VK") }
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { if (it.length <= 16_384) input = it },
-                    label = { Text("Импорт cookies") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true
-                )
+                val account = stored?.account
+                if (stored != null) {
+                    Text("● Сессия активна", color = Color(0xFF288448))
+                    val name = account?.name.orEmpty()
+                    val username = account?.username.orEmpty()
+                    val initials = name.split(' ').filter(String::isNotEmpty).take(2)
+                        .map { it.first().uppercaseChar() }.joinToString("")
+                    Surface(
+                        modifier = Modifier.size(48.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(initials.ifBlank { "VK" }, style = MaterialTheme.typography.titleMedium)
+                        }
+                    }
+                    Text(name.ifBlank { "Аккаунт VK" })
+                    if (username.isNotBlank()) Text("@$username")
+                    Text("Веб-сессия VK используется для получения реквизитов звонка (Relay). Данные хранятся локально на этом устройстве")
+                    TextButton(enabled = !clearing && !saving, onClick = { logout(switchAccount = true) }) {
+                        Text("Сменить аккаунт")
+                    }
+                } else {
+                    Text("Вход не выполнен")
+                    Button(enabled = !clearing && !saving, onClick = {
+                        autoPickup.reset()
+                        pageError = null
+                        message = null
+                        web = true
+                    }) { Text("Войти через VK") }
+                }
+                TextButton(enabled = !clearing && !saving, onClick = { manual = true }) {
+                    Text("Ввести cookies вручную")
+                }
+                if (manual) {
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { if (it.length <= 16_384) input = it },
+                        label = { Text("Импорт cookies") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    TextButton(enabled = !clearing && !saving, onClick = { save() }) { Text("Сохранить сессию") }
+                }
+                if (stored != null) {
+                    TextButton(enabled = !clearing && !saving, onClick = { logout() }) { Text("Выйти из аккаунта") }
+                }
                 message?.let { Text(it) }
             }
         },
         confirmButton = {
-            TextButton(enabled = !clearing && !saving, onClick = ::save) { Text("Сохранить сессию") }
-        },
-        dismissButton = {
-            TextButton(enabled = !clearing && !saving, onClick = ::logout) { Text("Очистить сессию") }
             TextButton(enabled = !clearing && !saving, onClick = ::finish) { Text("Закрыть") }
         }
     )

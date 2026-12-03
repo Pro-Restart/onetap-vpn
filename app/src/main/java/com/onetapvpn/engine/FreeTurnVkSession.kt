@@ -13,7 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 internal object FreeTurnVkSession {
-    class Session(val cookies: String, val userAgent: String)
+    class Session(val cookies: String, val userAgent: String, val account: VkAccountProfile? = null)
 
     private fun directory(context: Context) = context.noBackupFilesDir.resolve("freeturn-vk")
     private fun sessionFile(context: Context) = AtomicFile(directory(context).resolve("verified-session"))
@@ -57,12 +57,20 @@ internal object FreeTurnVkSession {
 
     fun read(context: Context): Session? = try {
         sessionFile(context).openRead().bufferedReader().use { reader ->
-            val userAgent = reader.readLine().orEmpty()
-            parse(reader.readLine().orEmpty(), userAgent)
+            decodeRecord(reader)
         }
     } catch (_: Exception) {
         null
     }
+
+    internal fun decodeRecord(reader: java.io.BufferedReader): Session? {
+        val userAgent = reader.readLine().orEmpty()
+        val session = parse(reader.readLine().orEmpty(), userAgent) ?: return null
+        return Session(session.cookies, session.userAgent, reader.readLine()?.let(VkAccountProfile::decode))
+    }
+
+    internal fun encodeRecord(session: Session): String =
+        "${session.userAgent}\n${session.cookies}\n${session.account?.encode().orEmpty()}"
 
     private var sdkInitialized = false
 
@@ -106,7 +114,7 @@ internal object FreeTurnVkSession {
         val file = sessionFile(context)
         val stream = file.startWrite()
         try {
-            stream.write("${session.userAgent}\n${session.cookies}".toByteArray(Charsets.UTF_8))
+            stream.write(encodeRecord(session).toByteArray(Charsets.UTF_8))
             file.finishWrite(stream)
         } catch (_: Exception) {
             file.failWrite(stream)
@@ -121,8 +129,10 @@ internal object FreeTurnVkSession {
 
     fun clear(context: Context): Boolean = edit(context) {
         if (sdkInitialized) Mobile.clearVKSession()
-        check(directory(context).deleteRecursively())
+        check(clearLocalData(directory(context)))
     }
+
+    internal fun clearLocalData(directory: File): Boolean = directory.deleteRecursively()
 
     private fun edit(context: Context, operation: () -> Unit): Boolean = try {
         lockFile(context).use { file ->
