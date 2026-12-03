@@ -38,6 +38,13 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.onetapvpn.BuildConfig
 import com.onetapvpn.engine.FreeTurnVkSession
+import com.onetapvpn.engine.VkSessionVerification
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import java.io.IOException
 import java.net.URI
 
 private const val vkLogin = "https://m.vk.com/"
@@ -122,32 +129,54 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         else message = "Отключите FreeTurn и повторите сброс сессии"
     }
 
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var signedIn by remember { mutableStateOf(FreeTurnVkSession.available(context)) }
+
     fun save() {
+        if (saving || clearing) return
         val data = if (web) {
             jar.flush()
             val cookies = vkCookieHosts.mapNotNull { jar.getCookie("https://$it/") }
-            FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty()).also {
-                Log.d(vkAuthTag, "hasSessionCookie=${it != null}")
-            }
+            FreeTurnVkSession.merge(cookies, view?.settings?.userAgentString.orEmpty())
         } else FreeTurnVkSession.parse(input)
         input = ""
-        message = when {
-            data == null -> if (web) "Завершите вход в VK и повторите сохранение" else
-                "Сессия VK не найдена или имеет неверный формат"
-            !FreeTurnVkSession.save(context, data) -> "Не удалось сохранить сессию. Отключите FreeTurn и повторите."
-            else -> { finish(); null }
+        if (data == null) {
+            message = "Завершите вход в VK или проверьте формат cookies"
+            return
+        }
+        saving = true
+        message = "Проверяем вход в VK…"
+        scope.launch {
+            try {
+                val verified = withContext(Dispatchers.IO) { VkSessionVerification.verify(data) }
+                if (verified == null) {
+                    message = "VK не подтвердил вход. Войдите заново и повторите сохранение."
+                } else if (withContext(Dispatchers.IO) { FreeTurnVkSession.save(context, verified) }) {
+                    signedIn = true
+                    view?.stopLoading()
+                    web = false
+                    message = null
+                } else {
+                    signedIn = FreeTurnVkSession.available(context)
+                    message = "FreeTurn не принял сессию. Если туннель активен, отключите его и повторите."
+                }
+            } catch (_: IOException) {
+                message = "Не удалось проверить вход в VK. Проверьте подключение к сети."
+            } finally {
+                saving = false
+            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            view?.destroy()
             jar.flush()
         }
     }
 
     if (web) {
-        BackHandler { if (!clearing) finish() }
+        BackHandler { if (!clearing && !saving) finish() }
         DisposableEffect(activityWindow) {
             val secure = WindowManager.LayoutParams.FLAG_SECURE
             val wasSecure = activityWindow.attributes.flags and secure != 0
@@ -159,13 +188,13 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row {
-                    TextButton(enabled = !clearing && trustedPage && pageError == null, onClick = ::save) {
+                    TextButton(enabled = !clearing && !saving && trustedPage && pageError == null, onClick = ::save) {
                         Text("Сохранить сессию")
                     }
-                    TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
+                    TextButton(enabled = !clearing && !saving, onClick = ::finish) { Text("Закрыть") }
                 }
-                TextButton(enabled = !clearing, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
-                TextButton(enabled = !clearing, onClick = { view?.loadUrl(vkLogin) }) {
+                TextButton(enabled = !clearing && !saving, onClick = ::logout) { Text("Выйти из аккаунта ВК") }
+                TextButton(enabled = !clearing && !saving, onClick = { view?.loadUrl(vkLogin) }) {
                     Text("Открыть мобильный VK")
                 }
                 message?.let { Text(it) }
@@ -180,6 +209,12 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                 }
                 AndroidView(
                     modifier = Modifier.weight(1f).fillMaxSize(),
+                    onReset = null,
+                    onRelease = { browser ->
+                        browser.stopLoading()
+                        browser.destroy()
+                        if (view === browser) view = null
+                    },
                     factory = { ctx ->
                         WebView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
@@ -261,12 +296,18 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     }
 
     AlertDialog(
-        onDismissRequest = { if (!clearing) finish() },
+        onDismissRequest = { if (!clearing && !saving) finish() },
         properties = DialogProperties(securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn),
-        title = { Text("Сессия VK для FreeTurn") },
+        title = {
+            Column {
+                Text("Сессия VK для FreeTurn")
+                if (signedIn) Text("Выполнен вход в VK", color = Color(0xFF288448))
+                else Text("Вход не выполнен")
+            }
+        },
         text = {
             Column {
-                TextButton(enabled = !clearing, onClick = { web = true }) { Text("Войти в VK") }
+                TextButton(enabled = !clearing && !saving, onClick = { web = true }) { Text("Войти в VK") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { if (it.length <= 16_384) input = it },
@@ -278,11 +319,11 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(enabled = !clearing, onClick = ::save) { Text("Сохранить сессию") }
+            TextButton(enabled = !clearing && !saving, onClick = ::save) { Text("Сохранить сессию") }
         },
         dismissButton = {
-            TextButton(enabled = !clearing, onClick = ::logout) { Text("Очистить сессию") }
-            TextButton(enabled = !clearing, onClick = ::finish) { Text("Закрыть") }
+            TextButton(enabled = !clearing && !saving, onClick = ::logout) { Text("Очистить сессию") }
+            TextButton(enabled = !clearing && !saving, onClick = ::finish) { Text("Закрыть") }
         }
     )
 }

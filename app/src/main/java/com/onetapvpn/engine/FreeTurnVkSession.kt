@@ -2,6 +2,7 @@ package com.onetapvpn.engine
 
 import android.content.Context
 import android.util.AtomicFile
+import com.freeturn.core.mobile.Mobile
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
@@ -13,7 +14,7 @@ internal object FreeTurnVkSession {
     class Session(val cookies: String, val userAgent: String)
 
     private fun directory(context: Context) = context.noBackupFilesDir.resolve("freeturn-vk")
-    private fun sessionFile(context: Context) = AtomicFile(directory(context).resolve("session"))
+    private fun sessionFile(context: Context) = AtomicFile(directory(context).resolve("verified-session"))
     private fun lockFile(context: Context) = RandomAccessFile(
         context.noBackupFilesDir.resolve("freeturn-vk.lock"), "rw"
     )
@@ -61,8 +62,28 @@ internal object FreeTurnVkSession {
         null
     }
 
+    private var sdkInitialized = false
+
     fun save(context: Context, session: Session): Boolean = edit(context) {
-        check(directory(context).resolve("sdk").deleteRecursively())
+        val stateDir = sdkDirectory(context)
+        Mobile.setLogBuffer(false)
+        Mobile.setStateDir(stateDir.absolutePath)
+        sdkInitialized = true
+        try {
+            val sdkFile = stateDir.resolve("vk_session.json")
+            check(!sdkFile.exists() || sdkFile.delete())
+            Mobile.setVKSession(session.cookies, session.userAgent)
+            check(Mobile.hasVKSession())
+            check(sdkFile.isFile)
+            writeVerifiedSession(context, session)
+        } catch (_: Exception) {
+            runCatching { Mobile.clearVKSession() }
+            runCatching { stateDir.deleteRecursively() }
+            error("VK session rejected")
+        }
+    }
+
+    private fun writeVerifiedSession(context: Context, session: Session) {
         val file = sessionFile(context)
         val stream = file.startWrite()
         try {
@@ -80,6 +101,7 @@ internal object FreeTurnVkSession {
     }
 
     fun clear(context: Context): Boolean = edit(context) {
+        if (sdkInitialized) Mobile.clearVKSession()
         check(directory(context).deleteRecursively())
     }
 
@@ -90,6 +112,8 @@ internal object FreeTurnVkSession {
         }
     } catch (_: Exception) {
         false
+    } catch (_: LinkageError) {
+        false
     }
 
     // Retain the lock for the lifetime of the private worker process.
@@ -99,14 +123,17 @@ internal object FreeTurnVkSession {
         val file = lockFile(context)
         try {
             val lock = file.channel.tryLock() ?: throw FreeTurnFailure(FreeTurnError.AUTH)
-            val stateDir = directory(context).resolve("sdk").canonicalFile
-            check(stateDir.parentFile == directory(context).absoluteFile)
+            val stateDir = sdkDirectory(context)
             workerLease = file to lock
             return stateDir
         } catch (_: Exception) {
             file.close()
             throw FreeTurnFailure(FreeTurnError.AUTH)
         }
+    }
+
+    private fun sdkDirectory(context: Context): File = directory(context).resolve("sdk").canonicalFile.also {
+        check(it.parentFile == directory(context).absoluteFile)
     }
 
     private val sessionCookieNames = setOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")

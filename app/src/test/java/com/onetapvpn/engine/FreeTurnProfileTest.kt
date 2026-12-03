@@ -64,6 +64,14 @@ class FreeTurnProfileTest {
         assertFalse(com.onetapvpn.ui.allowedVkLogin("https://id.vk.ru:8080/account/"))
     }
 
+    @Test fun vkVerificationRequiresServerSuccessAndAToken() {
+        assertTrue(VkSessionVerification.accepted("""{"type":"okay","data":{"access_token":"synthetic"}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"okay","data":{"access_token":""}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"okay","data":{}}"""))
+        assertFalse(VkSessionVerification.accepted("""{"type":"error","data":{"access_token":"synthetic"}}"""))
+        assertFalse(VkSessionVerification.accepted("<html>synthetic</html>"))
+    }
+
     @Test fun vkSessionAcceptsModernAuthorizationCookieNames() {
         for (name in listOf("remixsid", "remixnsid", "remixstid", "remixat", "remixrt", "remixlg")) {
             assertEquals("$name=synthetic", FreeTurnVkSession.parse("$name=synthetic")?.cookies)
