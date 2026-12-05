@@ -1,7 +1,8 @@
 package com.onetapvpn.engine
 
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
-import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
@@ -32,13 +33,13 @@ class ServerPickerActivity : ComponentActivity() {
             finish()
             return
         }
-        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         val catalog = ProcessProfileCatalog.get(application)
         val displayedEntries = mutableStateOf<List<CatalogProfile>?>(null)
         setContent {
             OneTapTheme {
                 ServerPickerContent(
-                    profiles = displayedEntries.value?.map { it.id to catalogDisplayName(it) },
+                    profiles = displayedEntries.value?.map { it.id to catalogDisplayName(it, catalog.profiles) },
                     activeId = state.catalogId,
                     onDismiss = ::finish,
                     onSelect = { id ->

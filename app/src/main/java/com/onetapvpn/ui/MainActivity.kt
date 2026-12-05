@@ -191,7 +191,7 @@ class MainActivity : ComponentActivity() {
                         canChangeCatalog = screen.canChangeCatalog,
                         vpnStatus = current.displayText(),
                         activeName = if (current.canDisconnect) screen.profiles
-                            .firstOrNull { it.id == current.catalogId }?.let(::catalogDisplayName)
+                            .firstOrNull { it.id == current.catalogId }?.let { catalogDisplayName(it, screen.profiles) }
                             ?: current.label?.let(::profileDisplayName) else null,
                         phase = current.phase,
                         canDisconnect = current.canDisconnect,
@@ -397,6 +397,7 @@ private fun MainScreen(
                 }
                 SelectedServerCard(
                     entry = current,
+                    profiles = profiles,
                     category = category,
                     latency = current?.let { latencies[it.id] },
                     enabled = selectionEnabled && profiles.isNotEmpty(),

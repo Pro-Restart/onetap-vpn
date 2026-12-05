@@ -29,7 +29,7 @@ import java.util.UUID
 
 @Composable
 internal fun SelectedServerCard(
-    entry: CatalogProfile?, category: ProfileCategory?, latency: LatencyResult?,
+    entry: CatalogProfile?, profiles: List<CatalogProfile>, category: ProfileCategory?, latency: LatencyResult?,
     enabled: Boolean, onOpen: () -> Unit, onHelp: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -46,9 +46,9 @@ internal fun SelectedServerCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(entry?.let(::catalogDisplayName) ?: "Сервер не выбран",
+                Text(entry?.let { catalogDisplayName(it, profiles) } ?: "Сервер не выбран",
                     modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (entry != null) Text("⌄", style = MaterialTheme.typography.titleLarge, color = colors.primary)
             }
             if (entry != null) {
@@ -102,7 +102,7 @@ internal fun ServerSelectionSheet(
                     color = if (isSelected) colors.primaryContainer else PanelInset
                 ) {
                     Row(
-                        Modifier.padding(end = if (category != null) 8.dp else 0.dp),
+                        Modifier.padding(end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
@@ -118,14 +118,12 @@ internal fun ServerSelectionSheet(
                         ) {
                             StatusDot(if (isSelected) colors.primary else colors.outline)
                             Column {
-                                Text(catalogDisplayName(entry), style = MaterialTheme.typography.titleSmall,
+                                Text(catalogDisplayName(entry, profiles), style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 LatencyLabel(latencies[entry.id], maxLines = 1)
                             }
                         }
-                        category?.let {
-                            ProtocolBadge(it, onClick = { help = it }, modifier = Modifier.widthIn(max = 160.dp))
-                        }
+                        ProtocolBadge(category, onClick = { help = category }, modifier = Modifier.widthIn(max = 160.dp))
                     }
                 }
             }
@@ -140,7 +138,7 @@ private fun ProtocolBadge(category: ProfileCategory, onClick: () -> Unit, modifi
     AssistChip(
         onClick = onClick,
         modifier = modifier,
-        label = { Text(category.title) },
+        label = { Text(category.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         trailingIcon = { Text("ⓘ", color = accent) },
         colors = AssistChipDefaults.assistChipColors(labelColor = accent, containerColor = accent.copy(alpha = 0.08f))
     )
@@ -202,5 +200,5 @@ internal fun ProtocolHelpCard(category: ProfileCategory, onDismiss: () -> Unit) 
 private fun protocolColor(category: ProfileCategory): Color = when (category) {
     ProfileCategory.WIREGUARD, ProfileCategory.HYSTERIA2 -> StatusGreen
     ProfileCategory.BYPASS, ProfileCategory.VLESS -> MaterialTheme.colorScheme.tertiary
-    ProfileCategory.MIERU, ProfileCategory.TRUSTTUNNEL -> MaterialTheme.colorScheme.primary
+    else -> MaterialTheme.colorScheme.primary
 }

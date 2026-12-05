@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.onetapvpn.engine.SessionPhase
 
@@ -68,7 +69,8 @@ internal fun ConnectionPanel(
                 }
             }
             activeName?.let {
-                Text(it, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+                Text(it, modifier = Modifier.fillMaxWidth(), style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             val diameter = if (compact) 160.dp else 172.dp
             val buttonColor = if (enabled) color else colors.onSurfaceVariant

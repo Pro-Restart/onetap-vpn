@@ -1,6 +1,5 @@
 <resources>
     <color name="onetap_background">#0D111B</color>
-    <color name="onetap_surface">#171D2C</color>
 
     <style name="Theme.OneTapVPN" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/onetap_background</item>
@@ -10,7 +9,11 @@
         <item name="android:windowLightNavigationBar">false</item>
     </style>
 
-    <style name="Theme.OneTapVPN.Picker" parent="Theme.Material3.Dark.Dialog.Alert">
-        <item name="android:colorBackground">@color/onetap_surface</item>
+    <style name="Theme.OneTapVPN.Picker" parent="Theme.Material3.Dark.Dialog">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
     </style>
 </resources>

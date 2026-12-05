@@ -10,6 +10,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import java.util.UUID
 
 @Composable
@@ -56,7 +57,7 @@ internal fun ServerPickerContent(
                         ) {
                             StatusDot(if (active) StatusGreen else colors.outline)
                             Column {
-                                Text(name, style = MaterialTheme.typography.titleMedium)
+                                Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (active) Text("Активен", color = StatusGreen, style = MaterialTheme.typography.labelMedium)
                             }
                         }

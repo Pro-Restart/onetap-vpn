@@ -8,32 +8,60 @@ import org.snakeyaml.engine.v2.api.LoadSettings
 
 internal enum class ProfileCategory(val title: String, val description: String) {
     WIREGUARD("WireGuard", "Лёгкое подключение на каждый день. Обычно самый быстрый вариант для видео, звонков и обычного интернета. Вход в VK не нужен."),
-    BYPASS(BYPASS_LABEL, "Выручает, когда работает только российский сегмент сети. Подключение идёт через звонок VK, поэтому понадобится вход в аккаунт."),
+    BYPASS("Обход белых", "Обход белых списков выручает, когда работает только российский сегмент сети. Подключение идёт через звонок VK, поэтому понадобится вход в аккаунт."),
     VLESS("VLESS", "Стабильный вариант для мобильной связи. Попробуйте VLESS, если сетевые фильтры мешают обычному подключению."),
     HYSTERIA2("Hysteria2", "Дома и на хорошем Wi-Fi Hysteria2 может буквально летать. Выбирайте его, когда важны высокая скорость и низкий пинг."),
     MIERU("Mieru", "Хороший вариант для мобильной связи и сетей с фильтрами. Попробуйте его, если другой профиль часто теряет соединение."),
-    TRUSTTUNNEL("TrustTunnel", "Хороший выбор для домашнего интернета и Wi-Fi. На удачном маршруте TrustTunnel летает: страницы открываются быстро, а пинг остаётся низким.")
+    TRUSTTUNNEL("TrustTunnel", "Хороший выбор для домашнего интернета и Wi-Fi. На удачном маршруте TrustTunnel летает: страницы открываются быстро, а пинг остаётся низким."),
+    TROJAN("Trojan", "Защищённое подключение поверх TLS. Попробуйте его для обычных сайтов и видео, если в вашей сети другие профили нестабильны."),
+    SHADOWSOCKS("Shadowsocks", "Лёгкий зашифрованный прокси для сайтов и приложений. Подойдёт, если важна простота и сервер хорошо отвечает."),
+    TUIC("TUIC", "Использует QUIC и подходит для звонков, видео и сетей с потерями пакетов. Ему нужен доступ к UDP."),
+    ANYTLS("AnyTLS", "Работает поверх TLS. Подойдёт для повседневных задач, если этот профиль стабильно подключается в вашей сети."),
+    SSH("SSH", "Защищённое соединение с сервером. Подойдёт для работы с текстом и сайтами, если вам уже предоставили такой профиль."),
+    NAIVEPROXY("NaiveProxy", "Прокси поверх HTTPS. Подойдёт для сайтов и повседневного интернета при хорошем соединении с сервером."),
+    OTHER("Другой протокол", "Это способ подключения к серверу. Проверьте задержку и попробуйте открыть знакомый сайт. Если соединение нестабильно, выберите другой профиль.")
 }
 
-internal fun profileCategory(entry: CatalogProfile): ProfileCategory? = when (entry.profile.engine) {
+internal fun protocolCategoryForType(type: String?): ProfileCategory = when (type?.trim()?.lowercase()) {
+    "vless" -> ProfileCategory.VLESS
+    "hysteria2", "hy2" -> ProfileCategory.HYSTERIA2
+    "mieru" -> ProfileCategory.MIERU
+    "trusttunnel" -> ProfileCategory.TRUSTTUNNEL
+    "wireguard", "wg", "amneziawg" -> ProfileCategory.WIREGUARD
+    "trojan" -> ProfileCategory.TROJAN
+    "shadowsocks", "ss" -> ProfileCategory.SHADOWSOCKS
+    "tuic" -> ProfileCategory.TUIC
+    "anytls" -> ProfileCategory.ANYTLS
+    "ssh" -> ProfileCategory.SSH
+    "naiveproxy", "naive" -> ProfileCategory.NAIVEPROXY
+    else -> ProfileCategory.OTHER
+}
+
+internal fun profileCategory(entry: CatalogProfile): ProfileCategory = when (entry.profile.engine) {
     Engine.FREETURN -> if (entry.freeTurnMode == FreeTurnMode.DIRECT) ProfileCategory.WIREGUARD else ProfileCategory.BYPASS
     Engine.AMNEZIA_WG -> ProfileCategory.WIREGUARD
     Engine.TRUSTTUNNEL -> ProfileCategory.TRUSTTUNNEL
     Engine.MIHOMO -> runCatching {
         val settings = LoadSettings.builder().setMaxAliasesForCollections(0).setCodePointLimit(1_048_576).build()
         val proxy = Load(settings).loadFromString(entry.profile.rawLink) as? Map<*, *>
-        when (proxy?.get("type")) {
-            "vless" -> ProfileCategory.VLESS
-            "hysteria2" -> ProfileCategory.HYSTERIA2
-            "mieru" -> ProfileCategory.MIERU
-            else -> null
-        }
-    }.getOrNull()
-    else -> null
+        protocolCategoryForType(proxy?.get("type") as? String)
+    }.getOrDefault(ProfileCategory.OTHER)
+    else -> ProfileCategory.OTHER
 }
 
-internal fun catalogDisplayName(entry: CatalogProfile): String {
+private val technicalTrustTunnelName = Regex(
+    """(?i)(?:trusttunnel(?:\s*·\s*|\s+))?[0-9a-f]{4,}|trusttunnel"""
+)
+
+internal fun catalogDisplayName(entry: CatalogProfile, profiles: List<CatalogProfile> = emptyList()): String {
     val name = entry.profile.label
+    if (entry.profile.engine == Engine.TRUSTTUNNEL &&
+        (name.isBlank() || technicalTrustTunnelName.matches(name.trim()))) {
+        val trustTunnelProfiles = profiles.filter { it.profile.engine == Engine.TRUSTTUNNEL }
+        val index = trustTunnelProfiles.indexOfFirst { it.id == entry.id }
+        return if (trustTunnelProfiles.size > 1 && index >= 0) "TrustTunnel · Быстрый узел ${index + 1}"
+        else "TrustTunnel · Быстрый узел"
+    }
     if (entry.profile.engine != Engine.FREETURN ||
         name !in setOf("FreeTurn", "FreeTurn Direct", "FreeTurn Relay", "FreeTurn Relay · требуется настройка")) return name
     return if (entry.freeTurnMode == FreeTurnMode.DIRECT) "WireGuard · Самый быстрый" else BYPASS_LABEL

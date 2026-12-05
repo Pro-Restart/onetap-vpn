@@ -34,7 +34,34 @@ class ProfileCategoriesTest {
         assertTrue(ProfileCategory.WIREGUARD.description.contains("Вход в VK не нужен"))
         assertTrue(ProfileCategory.BYPASS.description.contains("звонок VK"))
         assertEquals("Sample", catalogDisplayName(entry))
-        assertEquals(setOf("WireGuard", "Обход белых списков", "VLESS", "Hysteria2", "Mieru", "TrustTunnel"),
-            ProfileCategory.entries.map { it.title }.toSet())
+        assertEquals("Обход белых", ProfileCategory.BYPASS.title)
+        assertTrue(ProfileCategory.BYPASS.description.contains("белых списков"))
+    }
+
+    @Test fun trustTunnelTechnicalNamesBecomeReadableAndExplicitNamesStayIntact() {
+        fun entry(label: String) = CatalogProfile(UUID.randomUUID(), ServerProfile(Engine.TRUSTTUNNEL, "", label))
+        val first = entry("adc9")
+        val second = entry("TRUSTTUNNEL · 15af")
+        val named = entry("Финляндия · Дом")
+        val profiles = listOf(first, second, named)
+        assertEquals("TrustTunnel · Быстрый узел 1", catalogDisplayName(first, profiles))
+        assertEquals("TrustTunnel · Быстрый узел 2", catalogDisplayName(second, profiles))
+        assertEquals("TrustTunnel · Быстрый узел", catalogDisplayName(entry("")))
+        assertEquals(named.profile.label, catalogDisplayName(named, profiles))
+    }
+
+    @Test fun helpCoversCurrentAndFutureProtocolsAndUnknownTypes() {
+        val known = mapOf(
+            "WireGuard" to "WireGuard", "vless" to "VLESS", "hy2" to "Hysteria2",
+            "mieru" to "Mieru", "trusttunnel" to "TrustTunnel", "trojan" to "Trojan",
+            "ss" to "Shadowsocks", "tuic" to "TUIC", "anytls" to "AnyTLS",
+            "ssh" to "SSH", "naiveproxy" to "NaiveProxy"
+        )
+        for ((key, title) in known) {
+            assertEquals(title, protocolCategoryForType(key).title)
+        }
+        assertEquals(ProfileCategory.OTHER, protocolCategoryForType("future"))
+        assertEquals(ProfileCategory.OTHER, protocolCategoryForType(null))
+        assertTrue(ProfileCategory.entries.all { it.description.isNotBlank() })
     }
 }
