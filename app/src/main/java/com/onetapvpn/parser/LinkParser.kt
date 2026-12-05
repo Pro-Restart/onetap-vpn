@@ -95,8 +95,8 @@ object LinkParser {
     }
 
     private fun freeTurnProfile(link: String, result: FreeTurnImport): ServerProfile? = when (result) {
-        is FreeTurnImport.Valid -> ServerProfile(Engine.FREETURN, link, result.profile.mode.label)
-        is FreeTurnImport.RelayDraft -> ServerProfile(Engine.FREETURN, link, "FreeTurn Relay · требуется настройка")
+        is FreeTurnImport.Valid -> ServerProfile(Engine.FREETURN, link, decodedLabel(link)?.takeIf { it.isNotBlank() } ?: result.profile.displayName ?: result.profile.mode.label)
+        is FreeTurnImport.RelayDraft -> ServerProfile(Engine.FREETURN, link, decodedLabel(link)?.takeIf { it.isNotBlank() } ?: result.displayName ?: "FreeTurn Relay · требуется настройка")
         is FreeTurnImport.Invalid -> null
     }
 

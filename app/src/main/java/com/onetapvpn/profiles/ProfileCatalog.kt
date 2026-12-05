@@ -1,9 +1,29 @@
 package com.onetapvpn.profiles
 
+import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
+import com.onetapvpn.parser.FreeTurnImport
+import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.FreeTurnMode
 import java.util.UUID
 
-internal data class CatalogProfile(val id: UUID, val profile: ServerProfile)
+internal data class CatalogProfile(
+    val id: UUID,
+    val profile: ServerProfile,
+    val freeTurnMode: FreeTurnMode? = null
+) {
+    fun connectionConfig() = FreeTurnLinkParser.parse(profile.rawLink, freeTurnMode)
+
+    fun variants(): List<CatalogProfile> {
+        if (profile.engine != Engine.FREETURN || freeTurnMode != null) return listOf(this)
+        val originalMode = (connectionConfig() as? FreeTurnImport.Valid)?.profile?.mode ?: FreeTurnMode.RELAY
+        return FreeTurnMode.entries.reversed().map { mode ->
+            val variantId = if (mode == originalMode) id
+                else UUID.nameUUIDFromBytes("$id:${mode.name}".toByteArray(Charsets.UTF_8))
+            copy(id = variantId, freeTurnMode = mode)
+        }
+    }
+}
 
 internal data class ProfileCatalog(
     val entries: List<CatalogProfile> = emptyList(),
@@ -27,7 +47,7 @@ internal data class ProfileCatalog(
 
     companion object {
         fun imported(profiles: List<ServerProfile>): ProfileCatalog {
-            val entries = profiles.map { CatalogProfile(UUID.randomUUID(), it) }
+            val entries = profiles.flatMap { CatalogProfile(UUID.randomUUID(), it).variants() }
             return ProfileCatalog(entries, entries.firstOrNull()?.id)
         }
     }

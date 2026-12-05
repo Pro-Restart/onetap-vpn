@@ -24,7 +24,8 @@ internal enum class FreeTurnError(message: String) {
     TIMEOUT("Истекло время ожидания подключения."),
     NETWORK("Соединение с VPN потеряно."),
     RECOVERY_TIMEOUT("Не удалось восстановить соединение вовремя."),
-    AUTH("Войдите в VK или обновите сессию.");
+    AUTH("Войдите в VK или обновите сессию."),
+    VERIFICATION_REQUIRED("VK запросил дополнительную проверку. Войдите в VK повторно и попробуйте подключиться.");
 
     val userMessage = message
 }

@@ -67,7 +67,7 @@ class OneTapVpnTileService : TileService() {
             val catalog = ProcessProfileCatalog.get(application)
             withTimeoutOrNull(2_000) { snapshotFlow { catalog.loadingCatalog }.first { !it } }
             if (AppVpnService.states(this@OneTapVpnTileService).value.canDisconnect) return@launch
-            val profile = catalog.selected?.backgroundProfile(this@OneTapVpnTileService, catalog.freeTurnMode)
+            val profile = catalog.selected?.backgroundProfile(this@OneTapVpnTileService)
             if (profile == null || runCatching { AppVpnService.start(this@OneTapVpnTileService, profile) }.isFailure) {
                 openApp()
             }

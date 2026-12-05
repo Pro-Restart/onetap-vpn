@@ -66,10 +66,10 @@ android {
     }
 }
 
-val freeTurnVersion = "v5.0.0"
+val freeTurnVersion = "v5.1.0"
 val freeTurnArchive = layout.buildDirectory.file("freeturn/$freeTurnVersion/freeturn.aar")
 val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
-    val expected = "dac04bd1c6526d7c0ac63039cb3262850a183771d99aae4bda50c08bd8a9e85e"
+    val expected = "35a1949381ba1625ab2c59e77515deeb7512e96c1de7b558073d4b5ff2513bcf"
     val url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/$freeTurnVersion/freeturn.aar"
     val offline = gradle.startParameter.isOffline
     outputs.file(freeTurnArchive)

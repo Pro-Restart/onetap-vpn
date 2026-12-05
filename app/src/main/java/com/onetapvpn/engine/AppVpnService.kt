@@ -167,7 +167,7 @@ class AppVpnService : VpnService() {
             val id = intent.getStringExtra(EXTRA_CATALOG_ID)
             val chosen = if (catalog.canChangeCatalog) catalog.profiles.find { it.id.toString() == id } else null
             if (canPick(state, pickerAttempt(intent), chosen?.id) && chosen != null) {
-                val profile = chosen.backgroundProfile(this, catalog.freeTurnMode)
+                val profile = chosen.backgroundProfile(this)
                 if (profile != null && binding.start(startId, state.attemptId) { profile }) catalog.select(chosen.id)
             } else if (!state.canDisconnect) binding.stopAttempt(startId, null)
             return START_NOT_STICKY

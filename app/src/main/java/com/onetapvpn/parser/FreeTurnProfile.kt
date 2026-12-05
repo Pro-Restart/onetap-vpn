@@ -34,7 +34,8 @@ internal sealed interface FreeTurnImport {
     class RelayDraft(
         internal val fields: JsonObject,
         val needsCall: Boolean,
-        val needsTunnel: Boolean
+        val needsTunnel: Boolean,
+        val displayName: String?
     ) : FreeTurnImport
     data class Invalid(val error: FreeTurnImportError) : FreeTurnImport
 }
@@ -43,7 +44,8 @@ internal class FreeTurnProfile(
     val mode: FreeTurnMode,
     val wireGuard: String,
     val mtu: Int,
-    val coreConfig: String
+    val coreConfig: String,
+    val displayName: String?
 )
 
 internal object FreeTurnLinkParser {
@@ -62,10 +64,10 @@ internal object FreeTurnLinkParser {
     private val hexKey = Regex("[0-9A-Fa-f]{64}")
 
     fun parse(link: String, modeOverride: FreeTurnMode? = null): FreeTurnImport {
-        if (!link.startsWith(SCHEME, ignoreCase = true) || link.length - SCHEME.length !in 1..MAX_ENCODED) {
+        if (!link.startsWith(SCHEME, ignoreCase = true) || link.substringBefore('#').length - SCHEME.length !in 1..MAX_ENCODED) {
             return FreeTurnImport.Invalid(FreeTurnImportError.FORMAT)
         }
-        val encoded = link.substring(SCHEME.length)
+        val encoded = link.substring(SCHEME.length).substringBefore('#')
         if (!encodedPattern.matches(encoded)) return FreeTurnImport.Invalid(FreeTurnImportError.FORMAT)
 
         val json = try {
@@ -156,9 +158,9 @@ internal object FreeTurnLinkParser {
         } else if (key == null || !(hexKey.matches(key) || isWgKey(key))) {
             invalid(FreeTurnImportError.VALUE)
         }
-        json.text("name")
+        val displayName = json.text("name")?.takeIf { it.isNotBlank() }
         if (mode == FreeTurnMode.RELAY && (call == null || tunnel == null)) {
-            return FreeTurnImport.RelayDraft(json, needsCall = call == null, needsTunnel = tunnel == null)
+            return FreeTurnImport.RelayDraft(json, needsCall = call == null, needsTunnel = tunnel == null, displayName = displayName)
         }
         checkNotNull(tunnel)
 
@@ -190,7 +192,7 @@ internal object FreeTurnLinkParser {
                 put("mtu", tunnel.mtu)
             }
         }
-        return FreeTurnImport.Valid(FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString()), link)
+        return FreeTurnImport.Valid(FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString(), displayName), link)
     }
 
     private fun callCode(url: String): String? {

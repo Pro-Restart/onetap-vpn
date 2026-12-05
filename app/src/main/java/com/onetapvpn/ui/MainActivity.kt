@@ -42,7 +42,6 @@ import com.onetapvpn.engine.displayText
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
-import com.onetapvpn.parser.FreeTurnLinkParser
 import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.subscriptionUri
@@ -230,14 +229,7 @@ class MainActivity : ComponentActivity() {
                             if (active.canDisconnect) active.attemptId?.let { AppVpnService.stop(this, it) }
                             else if (active.phase != SessionPhase.DISCONNECTING) requestConnect()
                         },
-                        onOpenVk = { vkAuth = true },
-                        freeTurnMode = screen.freeTurnMode,
-                        onFreeTurnMode = { mode ->
-                            if (screen.freeTurnMode != mode && !pendingVpn.awaitingPermission) {
-                                screen.freeTurnMode = mode
-                                if (current.engine == Engine.FREETURN && current.canDisconnect) requestConnect()
-                            }
-                        }
+                        onOpenVk = { vkAuth = true }
                     )
                     if (subscriptionDialog) {
                         SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
@@ -264,7 +256,7 @@ class MainActivity : ComponentActivity() {
                     relayDraft?.let { edit ->
                         FreeTurnRelayDialog(edit.draft, onDismiss = { relayDraft = null }) { ready ->
                             relayDraft = null
-                            val completed = edit.entry.profile.copy(rawLink = ready.link, label = ready.profile.mode.label)
+                            val completed = edit.entry.profile.copy(rawLink = ready.link)
                             if (screen.replaceSelected(edit.entry, completed)) requestConnect()
                         }
                     }
@@ -287,7 +279,7 @@ class MainActivity : ComponentActivity() {
         var profile = entry.profile
 
         if (profile.engine == Engine.FREETURN) {
-            when (val imported = FreeTurnLinkParser.parse(profile.rawLink, screen.freeTurnMode)) {
+            when (val imported = entry.connectionConfig()) {
                 is FreeTurnImport.RelayDraft -> {
                     relayDraft = RelayDraftSelection(entry, imported)
                     return
@@ -303,7 +295,7 @@ class MainActivity : ComponentActivity() {
                         vkAuth = true
                         return
                     }
-                    profile = profile.copy(rawLink = imported.link, label = mode.label)
+                    profile = profile.copy(rawLink = imported.link)
                 }
             }
         }
@@ -360,8 +352,6 @@ private fun MainScreen(
     onClearCatalog: (() -> Unit)?,
     onConnectClick: () -> Unit,
     onOpenVk: () -> Unit,
-    freeTurnMode: FreeTurnMode,
-    onFreeTurnMode: (FreeTurnMode) -> Unit,
     vpnStatus: String? = null,
     phase: SessionPhase,
     canDisconnect: Boolean,
@@ -428,23 +418,6 @@ private fun MainScreen(
             if (catalogMessage.isNotBlank()) Text(catalogMessage, color = colors.onSurfaceVariant)
             storageMessage?.let { Text(it, color = colors.error) }
         }
-        if (selectedProfile?.engine == Engine.FREETURN) {
-            item {
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text(BYPASS_LABEL, style = MaterialTheme.typography.titleMedium)
-                        for (mode in FreeTurnMode.entries) {
-                            FilterChip(
-                                selected = mode == freeTurnMode,
-                                enabled = canChangeCatalog,
-                                onClick = { onFreeTurnMode(mode) },
-                                label = { Text(if (mode == FreeTurnMode.RELAY) "Через VK" else "Напрямую") }
-                            )
-                        }
-                    }
-                }
-            }
-        }
         item {
             Column {
                 OutlinedButton(onClick = onPickFile, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
@@ -471,7 +444,7 @@ private fun MainScreen(
             }
             items(profiles, key = { it.id.toString() }) { entry ->
                 ProfileRow(
-                    profile = entry.profile,
+                    entry = entry,
                     isSelected = entry.id == selectedId,
                     enabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING,
                     result = latencies[entry.id],
@@ -535,8 +508,18 @@ private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean
 }
 
 @Composable
-private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, result: LatencyResult?, onClick: () -> Unit) {
+private fun ProfileRow(entry: CatalogProfile, isSelected: Boolean, enabled: Boolean, result: LatencyResult?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val category = remember(entry) { profileCategory(entry) }
+    var showHelp by remember(entry.id) { mutableStateOf(false) }
+    if (showHelp && category != null) {
+        AlertDialog(
+            onDismissRequest = { showHelp = false },
+            title = { Text(category.title) },
+            text = { Text(category.description) },
+            confirmButton = { TextButton(onClick = { showHelp = false }) { Text("Понятно") } }
+        )
+    }
     Card(
         onClick = onClick,
         enabled = enabled,
@@ -544,7 +527,10 @@ private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boo
         colors = CardDefaults.cardColors(containerColor = if (isSelected) colors.primaryContainer else colors.surfaceVariant)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(profileDisplayName(profile.label), style = MaterialTheme.typography.titleMedium)
+            Text(catalogDisplayName(entry), style = MaterialTheme.typography.titleMedium)
+            category?.let { info ->
+                AssistChip(onClick = { showHelp = true }, label = { Text(info.title) })
+            }
             if (isSelected) Text("✓ Выбран", color = colors.primary, style = MaterialTheme.typography.labelMedium)
             val (text, color) = when (result) {
                 is LatencyResult.Measured -> {

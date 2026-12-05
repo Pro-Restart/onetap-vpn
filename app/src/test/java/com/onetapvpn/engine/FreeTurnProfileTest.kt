@@ -25,6 +25,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FreeTurnProfileTest {
+    @Test fun catalogVariantsRetainTheNameAndPersistTheirOwnConnectionModes() {
+        val profile = requireNotNull(LinkParser.detect(link("provider" to "vk", "vk" to "synthetic_call", "name" to "Original") + "#Nord%20Test"))
+        val catalog = com.onetapvpn.profiles.ProfileCatalog.imported(listOf(profile))
+        val (direct, relay) = catalog.entries
+        val directMode = (direct.connectionConfig() as FreeTurnImport.Valid).profile.mode
+        val relayMode = (relay.connectionConfig() as FreeTurnImport.Valid).profile.mode
+        assertEquals(FreeTurnMode.DIRECT, directMode)
+        assertEquals(FreeTurnMode.RELAY, relayMode)
+        assertTrue(directMode.canConnect(false))
+        assertFalse(relayMode.canConnect(false))
+        assertEquals("Nord Test", direct.profile.label)
+        assertEquals("Nord Test", relay.profile.label)
+        assertEquals("Original", LinkParser.detect(link("name" to "Original"))?.label)
+        assertTrue(com.onetapvpn.profiles.ProfileCatalog.imported(listOf(requireNotNull(LinkParser.detect(link()))))
+            .entries.last().connectionConfig() is FreeTurnImport.RelayDraft)
+        assertTrue(direct.id != relay.id)
+        val codec = com.onetapvpn.profiles.ProfileCatalogCodec
+        val saved = catalog.select(relay.id)
+        assertEquals(com.onetapvpn.profiles.CatalogResult.Success(saved), codec.decode(codec.encode(saved)))
+        val oldEntry = com.onetapvpn.profiles.CatalogProfile(relay.id, profile)
+        val old = com.onetapvpn.profiles.ProfileCatalog(listOf(oldEntry), oldEntry.id)
+        val migrated = (codec.decode(codec.encode(old)) as com.onetapvpn.profiles.CatalogResult.Success).value
+        assertEquals(2, migrated.entries.size)
+        assertEquals(FreeTurnMode.RELAY, migrated.selected?.freeTurnMode)
+    }
+
     private val privateKey = Base64.getEncoder().encodeToString(ByteArray(32) { 1 })
     private val publicKey = Base64.getEncoder().encodeToString(ByteArray(32) { 2 })
     private val tunnel = """

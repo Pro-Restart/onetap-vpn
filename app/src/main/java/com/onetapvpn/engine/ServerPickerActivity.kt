@@ -10,7 +10,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.lifecycleScope
-import com.onetapvpn.ui.profileDisplayName
+import com.onetapvpn.ui.catalogDisplayName
 import com.onetapvpn.ui.ProcessProfileCatalog
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -61,21 +61,21 @@ class ServerPickerActivity : ComponentActivity() {
             }
         }
         lifecycleScope.launch {
-            snapshotFlow { Triple(catalog.canChangeCatalog, catalog.profiles, catalog.freeTurnMode) }
-                .collectLatest { (ready, profiles, mode) ->
+            snapshotFlow { catalog.canChangeCatalog to catalog.profiles }
+                .collectLatest { (ready, profiles) ->
                     list.adapter = null
                     hint.text = "Загрузка профилей…"
                     if (!ready) return@collectLatest
                     val entries = withContext(Dispatchers.IO) {
                         profiles.filter {
                             ensureActive()
-                            it.id == state.catalogId || it.backgroundProfile(applicationContext, mode) != null
+                            it.id == state.catalogId || it.backgroundProfile(applicationContext) != null
                         }
                     }
                     hint.text = "Доступных профилей нет"
                     list.adapter = ArrayAdapter(this@ServerPickerActivity, android.R.layout.simple_list_item_1,
                         entries.map {
-                            val name = profileDisplayName(it.profile.label)
+                            val name = catalogDisplayName(it)
                             if (it.id == state.catalogId) "✓ $name · активен" else name
                         })
                     list.setOnItemClickListener { _, _, index, _ ->

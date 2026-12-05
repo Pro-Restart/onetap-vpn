@@ -3,6 +3,7 @@ package com.onetapvpn.profiles
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import java.util.UUID
+import com.onetapvpn.parser.FreeTurnMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -38,6 +39,7 @@ internal object ProfileCatalogCodec {
                     put("engine", entry.profile.engine.name)
                     put("rawLink", entry.profile.rawLink)
                     put("label", entry.profile.label)
+                    entry.freeTurnMode?.let { put("freeTurnMode", it.name) }
                 })
             }
         })
@@ -61,13 +63,13 @@ internal object ProfileCatalogCodec {
                     record.string("rawLink"),
                     record.string("label")
                 )
-                CatalogProfile(id, profile)
+                CatalogProfile(id, profile, record["freeTurnMode"]?.let { FreeTurnMode.valueOf(record.string("freeTurnMode")) })
             }
             val selectedId = when (root["selectedProfileId"]) {
                 null, JsonNull -> null
                 else -> parseId(root.string("selectedProfileId"))
             }
-            CatalogResult.Success(ProfileCatalog(entries, selectedId))
+            CatalogResult.Success(ProfileCatalog(entries.flatMap(CatalogProfile::variants), selectedId))
         } catch (_: IllegalArgumentException) {
             CatalogResult.Failure(CatalogError.INVALID_SNAPSHOT)
         }

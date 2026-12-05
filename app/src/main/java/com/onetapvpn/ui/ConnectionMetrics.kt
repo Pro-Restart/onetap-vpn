@@ -7,11 +7,11 @@ import android.net.NetworkCapabilities
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.adguard.trusttunnel.DeepLink
+import com.onetapvpn.engine.trustTunnelProbeEndpoints
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.net.URI
 import java.net.URL
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
@@ -109,20 +109,26 @@ internal fun measureProfileLatency(network: Network?, profile: ServerProfile): L
             proxy["server"].toString() to port.toString().toInt()
         }
         Engine.TRUSTTUNNEL -> {
-            val endpoint = DeepLink.decode(profile.rawLink).substringAfter("[endpoint]", "").substringBefore("\n[")
-            if (Regex("""upstream_protocol\s*=\s*"http3"""").containsMatchIn(endpoint)) return LatencyResult.AfterConnection
-            val address = Regex("""addresses\s*=\s*\[\s*"([^"]+)"""").find(endpoint)?.groupValues?.get(1) ?: return LatencyResult.Unavailable
-            val uri = URI("tcp://$address")
-            uri.host to uri.port
+            if (network == null) return LatencyResult.Unavailable
+            val addresses = trustTunnelProbeEndpoints(DeepLink.decode(profile.rawLink))
+            for (endpoint in addresses.take(3)) {
+                val result = runCatching { tcpLatency(network, endpoint.hostString, endpoint.port) }.getOrNull()
+                if (result != null) return result
+            }
+            return LatencyResult.Unavailable
         }
         Engine.FREETURN -> return LatencyResult.AfterConnection
         else -> return LatencyResult.Unavailable
     }
     if (network == null) return LatencyResult.Unavailable
-    val start = android.os.SystemClock.elapsedRealtime()
-    val address = network.getAllByName(endpoint.first.removeSurrounding("[", "]")).first()
-    network.socketFactory.createSocket().use { socket ->
-        socket.connect(InetSocketAddress(address, endpoint.second), 2_500)
-    }
-    LatencyResult.Measured((android.os.SystemClock.elapsedRealtime() - start).coerceAtLeast(1))
+    tcpLatency(network, endpoint.first, endpoint.second)
 }.getOrDefault(LatencyResult.Unavailable)
+
+private fun tcpLatency(network: Network, host: String, port: Int): LatencyResult.Measured {
+    val start = android.os.SystemClock.elapsedRealtime()
+    val address = network.getAllByName(host.removeSurrounding("[", "]")).first()
+    network.socketFactory.createSocket().use { socket ->
+        socket.connect(InetSocketAddress(address, port), 2_500)
+    }
+    return LatencyResult.Measured((android.os.SystemClock.elapsedRealtime() - start).coerceAtLeast(1))
+}

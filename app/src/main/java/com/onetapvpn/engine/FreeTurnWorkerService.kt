@@ -78,6 +78,12 @@ class FreeTurnWorkerService : Service() {
                             runCatching { host.failed(FreeTurnError.AUTH.ordinal) }
                         }
                     }
+                    override fun onCaptcha(url: String, manual: Boolean) {
+                        if (manual && url.isNotBlank() && !stopping.get()) {
+                            runCatching { host.failed(FreeTurnError.VERIFICATION_REQUIRED.ordinal) }
+                        }
+                    }
+
                     override fun onVKCookiesUpdated(cookies: String) = Unit
                     override fun onLog(level: String, message: String, timestamp: Long) = Unit
                     override fun onState(state: String, streams: Long, total: Long, error: String) = Unit

@@ -8,12 +8,12 @@
 
 ### Requirement: Плановая и ручная проверка релизов FreeTurn
 
-Workflow `.github/workflows/check-freeturn-release.yml` SHALL запускаться по расписанию и вручную. Он SHALL сравнивать закреплённую в `app/build.gradle.kts` версию со стабильным релизом `hackdiaz-dev/free-turn-proxy` по правилам SemVer.
+Workflow `.github/workflows/check-freeturn-release.yml` SHALL запускаться по расписанию и вручную. Он SHALL сравнивать закреплённую в `app/build.gradle.kts` версию со стабильным релизом `hackdiaz-dev/free-turn-proxy` по правилам SemVer и учитывать стабильный релиз Android-клиента.
 
 #### Scenario: Опубликован новый стабильный релиз
 
 - **WHEN** версия стабильного upstream-релиза выше закреплённой
-- **THEN** workflow создаёт одну задачу GitHub Issue для этой версии со ссылкой и шагами проверки AAR и SHA-256
+- **THEN** workflow сверяет SHA-256, проверяет Java/JNI изоляцию и запускает JVM-тесты и сборку. При успехе он создаёт PR со ссылкой на APK. При сбое он создаёт Issue со ссылкой на запуск и безопасной выдержкой из журнала.
 
 #### Scenario: Задачу GitHub Issue нельзя создать
 

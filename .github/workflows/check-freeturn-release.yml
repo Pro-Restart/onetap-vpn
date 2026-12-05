@@ -1,4 +1,4 @@
-name: Check FreeTurn release
+name: Update FreeTurn SDK
 
 on:
   schedule:
@@ -6,7 +6,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
   issues: write
 
 concurrency:
@@ -14,74 +15,159 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
+  update:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      GOTOOLCHAIN: local
+      GOFLAGS: '-p=2'
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
-      - name: Compare releases and file an SDK update issue
+      - name: Check stable app and core releases
+        id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh api repos/hackdiaz-dev/free-turn-proxy/releases/latest > "$RUNNER_TEMP/freeturn-release.json"; then
-            echo "Could not read the latest FreeTurn release from GitHub." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
+          gh api repos/hackdiaz-dev/turn-proxy-android/releases/latest > "$RUNNER_TEMP/ft-app.json"
+          gh api repos/hackdiaz-dev/free-turn-proxy/releases/latest > "$RUNNER_TEMP/ft-core.json"
           python3 - <<'PY'
+          import hashlib
           import json
           import os
           import re
           import subprocess
           from pathlib import Path
 
-          release = json.loads((Path(os.environ["RUNNER_TEMP"]) / "freeturn-release.json").read_text())
-          gradle = Path("app/build.gradle.kts").read_text()
-          current = re.findall(r'^val freeTurnVersion = "([^"]+)"$', gradle, re.M)
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          gradle_file = Path("app/build.gradle.kts")
+          gradle = gradle_file.read_text()
+          pin = r'^val freeTurnVersion = "(v[0-9.]+)"$'
+          current, = re.findall(pin, gradle, re.M)
 
           def version(tag):
-              match = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
-              if match is None:
-                  raise ValueError("Expected a stable FreeTurn version in major.minor.patch format.")
-              return tuple(map(int, match.groups()))
+              if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
+                  raise ValueError("Invalid stable version")
+              return tuple(map(int, tag[1:].split(".")))
 
-          if len(current) != 1:
-              raise SystemExit("Expected one pinned FreeTurn version in app/build.gradle.kts.")
-          tag = release["tag_name"]
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-              try:
-                  newer = not release["draft"] and not release["prerelease"] and version(tag) > version(current[0])
-              except ValueError as error:
-                  summary.write(f"{error}\n")
-                  raise SystemExit(1)
-              if not newer:
-                  summary.write("No newer stable FreeTurn release.\n")
-                  raise SystemExit(0)
+          app = json.loads((tmp / "ft-app.json").read_text())
+          core = json.loads((tmp / "ft-core.json").read_text())
+          tag = core["tag_name"]
+          version(app["tag_name"])
+          if any(r["draft"] or r["prerelease"] for r in (app, core)) or version(tag) <= version(current):
+              raise SystemExit(0)
 
-              url = f"https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/{tag}"
-              summary.write(f"FreeTurn {current[0]} → [{tag}]({url})\n")
-              repo = os.environ["GITHUB_REPOSITORY"]
-              title = f"Update FreeTurn SDK to {tag}"
-              issues = subprocess.check_output(
-                  ["gh", "api", "--paginate", "--slurp",
-                   f"repos/{repo}/issues?state=all&per_page=100"], text=True
-              )
-              if any(item["title"] == title and "pull_request" not in item
-                     for page in json.loads(issues) for item in page):
-                  summary.write("An issue for this version already exists.\n")
-                  raise SystemExit(0)
-
-              body = (f"FreeTurn {tag} is available: {url}\n\n"
-                      f"The Android app currently pins {current[0]}. "
-                      "Verify the official Android AAR and SHA-256, check the SDK contract "
-                      "and verify Java/JNI isolation with Mihomo before updating the pin.")
-              result = subprocess.run(
-                  ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
-                  capture_output=True, text=True
-              )
-              if result.returncode:
-                  summary.write("Could not create the issue. Check the workflow's issue permissions.\n")
-                  raise SystemExit(result.returncode)
-              summary.write(result.stdout)
+          url = f"https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/{tag}/freeturn.aar"
+          asset, = (a for a in core["assets"] if a["name"] == "freeturn.aar" and a["browser_download_url"] == url)
+          archive = Path(f"app/build/freeturn/{tag}/freeturn.aar")
+          archive.parent.mkdir(parents=True, exist_ok=True)
+          subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2",
+                          "--output", str(archive), url], check=True)
+          with archive.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          if asset.get("digest") != f"sha256:{digest}":
+              raise SystemExit("SDK digest differs from the official release metadata")
+          gradle, count = re.subn(r'^    val expected = "[a-f0-9]{64}"$', f'    val expected = "{digest}"', gradle, flags=re.M)
+          if count != 1:
+              raise SystemExit("Expected exactly one SDK digest pin")
+          gradle_file.write_text(re.sub(pin, f'val freeTurnVersion = "{tag}"', gradle, flags=re.M))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"tag={tag}", f"app_tag={app['tag_name']}", f"aar={archive}", f"sha256={digest}", sep="\n", file=out)
           PY
+      - uses: actions/setup-go@v5
+        if: steps.candidate.outputs.tag != ''
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: mihomo-bridge/go.sum
+      - uses: actions/setup-java@v4
+        if: steps.candidate.outputs.tag != ''
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        if: steps.candidate.outputs.tag != ''
+      - name: Build and verify isolated Mihomo bindings
+        if: steps.candidate.outputs.tag != ''
+        env:
+          FREETURN_AAR: ${{ steps.candidate.outputs.aar }}
+        run: |
+          sdkmanager "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
+          python3 mihomo-bridge/scripts/verify-aar.py app/libs/mihomo.aar "$FREETURN_AAR"
+      - name: Run JVM tests and build debug APK
+        id: build
+        if: steps.candidate.outputs.tag != ''
+        env:
+          GPR_USER: ${{ secrets.GPR_USER }}
+          GPR_KEY: ${{ secrets.GPR_KEY }}
+        run: |
+          bash ./gradlew testDebugUnitTest assembleDebug --console=plain 2>&1 | tee "$RUNNER_TEMP/freeturn-build.log"
+      - uses: actions/upload-artifact@v4
+        id: apk
+        if: steps.candidate.outputs.tag != ''
+        with:
+          name: OneTapVPN-debug-apk-${{ steps.candidate.outputs.tag }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Open or update the SDK pull request
+        if: steps.apk.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+          APP_TAG: ${{ steps.candidate.outputs.app_tag }}
+          SHA256: ${{ steps.candidate.outputs.sha256 }}
+          APK_URL: ${{ steps.apk.outputs.artifact-url }}
+        run: |
+          branch="automation/freeturn-$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add app/build.gradle.kts
+          git commit -m "Update FreeTurn SDK to $TAG"
+          gh auth setup-git
+          if ! git ls-remote --exit-code --heads origin "refs/heads/$branch"; then
+            git push origin "$branch"
+          fi
+          body="$RUNNER_TEMP/freeturn-pr.md"
+          cat > "$body" <<EOF
+          Android upstream release: $APP_TAG
+          Core AAR release: $TAG
+          SHA-256: $SHA256
+
+          JVM tests, debug build and Java/JNI isolation checks passed.
+
+          [Download Debug APK]($APK_URL)
+          EOF
+          pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            gh pr create --head "$branch" --base main --title "Update FreeTurn SDK to $TAG" --body-file "$body"
+          else
+            gh pr edit "$pr" --body-file "$body"
+          fi
+      - name: Report build failure
+        if: failure() && steps.candidate.outputs.tag != '' && steps.apk.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          title="FreeTurn $TAG compatibility check failed"
+          issue=$(gh issue list --state open --search "$title in:title" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          body="$RUNNER_TEMP/freeturn-issue.md"
+          echo "Build and diagnostics: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$body"
+          if [[ -f "$RUNNER_TEMP/freeturn-build.log" ]]; then
+            echo >> "$body"
+            # Copy task names and compiler locations only. Full output stays in the Action log.
+            grep -Eo '^> Task :[A-Za-z0-9:_-]+ FAILED|^e: file:///[^[:space:]]+/app/src/[A-Za-z0-9/_.-]+:[0-9]+:[0-9]+' "$RUNNER_TEMP/freeturn-build.log" | tail -20 >> "$body" || true
+          fi
+          if [[ -z "$issue" ]]; then
+            gh issue create --title "$title" --body-file "$body"
+          else
+            gh issue edit "$issue" --body-file "$body"
+          fi

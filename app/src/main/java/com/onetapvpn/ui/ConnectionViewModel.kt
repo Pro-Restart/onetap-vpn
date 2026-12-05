@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
-import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.LinkParser
 import com.onetapvpn.parser.SubscriptionError
 import com.onetapvpn.parser.SubscriptionFailure
@@ -67,7 +66,6 @@ internal class ConnectionScreenState(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val subscriptionImporter: SubscriptionImporter = SubscriptionImporter()
 ) {
-    var freeTurnMode by mutableStateOf(FreeTurnMode.RELAY)
 
     private var catalog by mutableStateOf(ProfileCatalog())
     val profiles get() = catalog.entries

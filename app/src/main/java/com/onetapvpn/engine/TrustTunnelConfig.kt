@@ -196,3 +196,15 @@ private fun hasUniqueTableHeaders(lines: List<String>, inlineTables: List<List<S
     }
     return true
 }
+
+
+internal fun trustTunnelProbeEndpoints(decodedToml: String): List<java.net.InetSocketAddress> {
+    val endpoint = parseConfig(decodedToml)?.child("endpoint").asTable() ?: return emptyList()
+    return endpoint.child("addresses").value().asStringList().orEmpty().mapNotNull { address ->
+        val uri = runCatching { java.net.URI("tcp://$address") }.getOrNull() ?: return@mapNotNull null
+        val host = uri.host?.removeSurrounding("[", "]") ?: return@mapNotNull null
+        if (uri.rawUserInfo != null || !uri.rawPath.isNullOrEmpty() || uri.rawQuery != null ||
+            uri.rawFragment != null || uri.port !in 1..65535) return@mapNotNull null
+        java.net.InetSocketAddress.createUnresolved(host, uri.port)
+    }
+}
