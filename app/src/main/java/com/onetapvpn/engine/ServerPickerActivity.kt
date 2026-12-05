@@ -1,15 +1,15 @@
 package com.onetapvpn.engine
 
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View.MeasureSpec
-import android.widget.ArrayAdapter
-import android.widget.FrameLayout
-import android.widget.ListView
-import android.widget.TextView
+import android.view.Window
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.lifecycleScope
+import com.onetapvpn.profiles.CatalogProfile
+import com.onetapvpn.ui.OneTapTheme
+import com.onetapvpn.ui.ServerPickerContent
 import com.onetapvpn.ui.catalogDisplayName
 import com.onetapvpn.ui.ProcessProfileCatalog
 import java.util.UUID
@@ -32,27 +32,22 @@ class ServerPickerActivity : ComponentActivity() {
             finish()
             return
         }
-        title = "Выберите сервер"
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         val catalog = ProcessProfileCatalog.get(application)
-        val list = object : ListView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val limit = resources.displayMetrics.heightPixels * 2 / 3
-                val height = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) limit
-                    else minOf(limit, MeasureSpec.getSize(heightMeasureSpec))
-                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.AT_MOST))
+        val displayedEntries = mutableStateOf<List<CatalogProfile>?>(null)
+        setContent {
+            OneTapTheme {
+                ServerPickerContent(
+                    profiles = displayedEntries.value?.map { it.id to catalogDisplayName(it) },
+                    activeId = state.catalogId,
+                    onDismiss = ::finish,
+                    onSelect = { id ->
+                        if (canPick(sessions.value, attempt, id)) AppVpnService.pick(this, attempt, id)
+                        finish()
+                    }
+                )
             }
         }
-        val hint = TextView(this).apply {
-            gravity = Gravity.CENTER
-            text = "Загрузка профилей…"
-            val padding = (16 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding, padding, padding)
-        }
-        setContentView(FrameLayout(this).apply {
-            addView(list)
-            addView(hint)
-        })
-        list.emptyView = hint
         setFinishOnTouchOutside(true)
 
         lifecycleScope.launch {
@@ -63,8 +58,7 @@ class ServerPickerActivity : ComponentActivity() {
         lifecycleScope.launch {
             snapshotFlow { catalog.canChangeCatalog to catalog.profiles }
                 .collectLatest { (ready, profiles) ->
-                    list.adapter = null
-                    hint.text = "Загрузка профилей…"
+                    displayedEntries.value = null
                     if (!ready) return@collectLatest
                     val entries = withContext(Dispatchers.IO) {
                         profiles.filter {
@@ -72,17 +66,7 @@ class ServerPickerActivity : ComponentActivity() {
                             it.id == state.catalogId || it.backgroundProfile(applicationContext) != null
                         }
                     }
-                    hint.text = "Доступных профилей нет"
-                    list.adapter = ArrayAdapter(this@ServerPickerActivity, android.R.layout.simple_list_item_1,
-                        entries.map {
-                            val name = catalogDisplayName(it)
-                            if (it.id == state.catalogId) "✓ $name · активен" else name
-                        })
-                    list.setOnItemClickListener { _, _, index, _ ->
-                        val id = entries[index].id
-                        if (canPick(sessions.value, attempt, id)) AppVpnService.pick(this@ServerPickerActivity, attempt, id)
-                        finish()
-                    }
+                    displayedEntries.value = entries
                 }
         }
     }

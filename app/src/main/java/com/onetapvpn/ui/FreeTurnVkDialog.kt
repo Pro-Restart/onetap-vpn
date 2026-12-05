@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -31,6 +33,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -384,36 +388,47 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
         properties = DialogProperties(securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn),
         title = { Text("Сессия VK") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val account = stored?.account
                 if (stored != null) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.large,
-                        color = MaterialTheme.colorScheme.surfaceVariant
+                        color = PanelInset,
+                        border = BorderStroke(1.dp, PanelEdge)
                     ) {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             val name = account?.name.orEmpty()
                             val username = account?.username.orEmpty()
                             val initials = name.split(' ').filter(String::isNotEmpty).take(2)
                                 .map { it.first().uppercaseChar() }.joinToString("")
-                            Surface(
-                                modifier = Modifier.size(48.dp),
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(initials.ifBlank { "VK" }, style = MaterialTheme.typography.titleMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    modifier = Modifier.size(44.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.secondaryContainer
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(initials.ifBlank { "VK" }, style = MaterialTheme.typography.titleMedium)
+                                    }
+                                }
+                                Column {
+                                    Text(name.ifBlank { "Аккаунт VK" }, style = MaterialTheme.typography.titleMedium)
+                                    if (username.isNotBlank()) Text("@$username", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            Text(name.ifBlank { "Аккаунт VK" }, style = MaterialTheme.typography.titleMedium)
-                            if (username.isNotBlank()) Text("@$username", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("● Сессия активна", color = StatusGreen)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                StatusDot(StatusGreen)
+                                Text("Сессия активна", color = StatusGreen, style = MaterialTheme.typography.labelLarge)
+                            }
                             Text("Веб-сессия VK используется для подключения через звонок. Данные хранятся на этом устройстве.",
-                                style = MaterialTheme.typography.bodyMedium)
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    TextButton(enabled = !clearing && !saving, onClick = { logout(switchAccount = true) }) {
+                    FilledTonalButton(
+                        enabled = !clearing && !saving, onClick = { logout(switchAccount = true) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text("Сменить аккаунт")
                     }
                 } else {
@@ -425,7 +440,9 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                         web = true
                     }) { Text("Войти через VK") }
                 }
-                TextButton(enabled = !clearing && !saving, onClick = { manual = true }) {
+                OutlinedButton(
+                    enabled = !clearing && !saving, onClick = { manual = true }, modifier = Modifier.fillMaxWidth()
+                ) {
                     Text("Ввести cookies вручную")
                 }
                 if (manual) {
