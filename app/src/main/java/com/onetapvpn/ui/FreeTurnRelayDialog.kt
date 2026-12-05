@@ -29,7 +29,7 @@ internal fun FreeTurnRelayDialog(
     var error by remember(draft) { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Настройка FreeTurn Relay") },
+        title = { Text("Настройка подключения через VK") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (draft.needsCall) {

@@ -14,17 +14,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class FreeTurnError(message: String) {
-    ABI("FreeTurn доступен только на ARM Android."),
-    RELEASE_UNVERIFIED("FreeTurn пока доступен только в тестовой сборке."),
-    PERMISSION("VPN-разрешение FreeTurn отсутствует или отозвано."),
-    CONFIG("Ядро FreeTurn отклонило конфигурацию."),
-    TUN("Не удалось создать VPN-интерфейс FreeTurn."),
-    PROTECT("Не удалось защитить сокет FreeTurn."),
-    START("Не удалось запустить ядро FreeTurn."),
-    TIMEOUT("FreeTurn не подтвердил подключение в срок."),
-    NETWORK("Соединение FreeTurn потеряно."),
-    RECOVERY_TIMEOUT("FreeTurn не восстановил соединение в срок."),
-    AUTH("Войдите в VK или обновите сессию FreeTurn.");
+    ABI("Этот режим доступен только на устройствах Android с процессором ARM."),
+    RELEASE_UNVERIFIED("Этот режим пока доступен только в тестовой сборке."),
+    PERMISSION("Системное разрешение VPN отсутствует или отозвано."),
+    CONFIG("Не удалось применить настройки подключения."),
+    TUN("Не удалось создать VPN-интерфейс."),
+    PROTECT("Не удалось подготовить сетевое соединение."),
+    START("Не удалось запустить VPN."),
+    TIMEOUT("Истекло время ожидания подключения."),
+    NETWORK("Соединение с VPN потеряно."),
+    RECOVERY_TIMEOUT("Не удалось восстановить соединение вовремя."),
+    AUTH("Войдите в VK или обновите сессию.");
 
     val userMessage = message
 }
@@ -40,7 +40,7 @@ internal class FreeTurnFailure(val code: FreeTurnError) : SessionFailure(code.us
 
 internal fun requireFreeTurnProfile(link: String): FreeTurnProfile = when (val result = FreeTurnLinkParser.parse(link)) {
     is FreeTurnImport.Valid -> result.profile
-    is FreeTurnImport.RelayDraft -> throw SessionFailure("Заполните данные профиля FreeTurn Relay перед подключением.")
+    is FreeTurnImport.RelayDraft -> throw SessionFailure("Заполните данные профиля для подключения через VK.")
     is FreeTurnImport.Invalid -> throw SessionFailure(result.error.message)
 }
 

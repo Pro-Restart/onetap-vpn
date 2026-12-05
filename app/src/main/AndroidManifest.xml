@@ -34,7 +34,7 @@
         <activity android:name=".engine.ServerPickerActivity"
             android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="com.onetapvpn.picker"
-            android:theme="@android:style/Theme.Material.Dialog.Alert" />
+            android:theme="@style/Theme.OneTapVPN.Picker" />
 
         <service
             android:name=".engine.OneTapVpnTileService"

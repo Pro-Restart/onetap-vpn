@@ -19,6 +19,9 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -26,6 +29,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -53,7 +58,6 @@ import com.onetapvpn.BuildConfig
 import com.onetapvpn.engine.FreeTurnVkSession
 import com.onetapvpn.engine.VkSessionVerification
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -168,7 +172,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                 manual = false
                 if (!switchAccount) onDismiss()
             }
-        } else message = "Отключите FreeTurn и повторите сброс сессии"
+        } else message = "Отключите VPN и повторите сброс сессии"
     }
 
     val scope = rememberCoroutineScope()
@@ -212,7 +216,7 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
                         message = null
                     } else {
                         stored = FreeTurnVkSession.read(context)
-                        message = "FreeTurn не принял сессию. Если туннель активен, отключите его и повторите."
+                        message = "Не удалось сохранить сессию VK. Если туннель активен, отключите его и повторите."
                     }
                 }
             } catch (_: IOException) {
@@ -378,28 +382,37 @@ internal fun FreeTurnVkDialog(activityWindow: Window, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = { if (!clearing && !saving) finish() },
         properties = DialogProperties(securePolicy = if (BuildConfig.DEBUG) SecureFlagPolicy.SecureOff else SecureFlagPolicy.SecureOn),
-        title = { Text("Сессия VK для FreeTurn") },
+        title = { Text("Сессия VK") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 val account = stored?.account
                 if (stored != null) {
-                    Text("● Сессия активна", color = Color(0xFF288448))
-                    val name = account?.name.orEmpty()
-                    val username = account?.username.orEmpty()
-                    val initials = name.split(' ').filter(String::isNotEmpty).take(2)
-                        .map { it.first().uppercaseChar() }.joinToString("")
                     Surface(
-                        modifier = Modifier.size(48.dp),
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(initials.ifBlank { "VK" }, style = MaterialTheme.typography.titleMedium)
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val name = account?.name.orEmpty()
+                            val username = account?.username.orEmpty()
+                            val initials = name.split(' ').filter(String::isNotEmpty).take(2)
+                                .map { it.first().uppercaseChar() }.joinToString("")
+                            Surface(
+                                modifier = Modifier.size(48.dp),
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(initials.ifBlank { "VK" }, style = MaterialTheme.typography.titleMedium)
+                                }
+                            }
+                            Text(name.ifBlank { "Аккаунт VK" }, style = MaterialTheme.typography.titleMedium)
+                            if (username.isNotBlank()) Text("@$username", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("● Сессия активна", color = StatusGreen)
+                            Text("Веб-сессия VK используется для подключения через звонок. Данные хранятся на этом устройстве.",
+                                style = MaterialTheme.typography.bodyMedium)
                         }
                     }
-                    Text(name.ifBlank { "Аккаунт VK" })
-                    if (username.isNotBlank()) Text("@$username")
-                    Text("Веб-сессия VK используется для получения реквизитов звонка (Relay). Данные хранятся локально на этом устройстве")
                     TextButton(enabled = !clearing && !saving, onClick = { logout(switchAccount = true) }) {
                         Text("Сменить аккаунт")
                     }

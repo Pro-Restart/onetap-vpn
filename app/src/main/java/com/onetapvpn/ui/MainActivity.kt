@@ -2,8 +2,8 @@ package com.onetapvpn.ui
 
 import android.Manifest
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.Crossfade
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import com.onetapvpn.engine.SessionPhase
 import com.onetapvpn.profiles.shouldSwitchProfile
 import kotlinx.coroutines.async
@@ -172,7 +172,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             var dismissedTag by remember(update.value?.tag) { mutableStateOf<String?>(null) }
-            MaterialTheme {
+            OneTapTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var subscriptionDialog by remember { mutableStateOf(false) }
                     if (vkAuth) {
@@ -299,7 +299,7 @@ class MainActivity : ComponentActivity() {
                 is FreeTurnImport.Valid -> {
                     val mode = imported.profile.mode
                     if (!mode.canConnect(mode == FreeTurnMode.DIRECT || FreeTurnVkSession.available(applicationContext))) {
-                        screen.message = "Для FreeTurn Relay войдите в VK"
+                        screen.message = "Для подключения через VK войдите в аккаунт"
                         vkAuth = true
                         return
                     }
@@ -370,106 +370,124 @@ private fun MainScreen(
     measuring: Boolean,
     onRefreshLatency: () -> Unit
 ) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+    val colors = MaterialTheme.colorScheme
+    val buttonLabel = when (phase) {
+        SessionPhase.CONNECTING -> "Подключение..."
+        SessionPhase.DISCONNECTING -> "Отключение..."
+        else -> if (canDisconnect) "Отключиться" else "Подключиться"
+    }
+    val buttonColor by animateColorAsState(
+        if (canDisconnect) colors.tertiary else colors.primary, label = "vpnButtonColor"
+    )
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("OneTap VPN", fontSize = 26.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 16.dp))
-
-        OutlinedButton(onClick = onPickFile, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
-            Text("Загрузить файл со ссылками (.txt)")
+        item {
+            Text("OneTap VPN", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         }
-        OutlinedButton(onClick = onPickSubscription, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
-            Text("Импортировать подписку")
-        }
-        if (onCancelSubscription != null) {
-            TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
-        }
-        if (onClearCatalog != null) {
-            TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
-        }
-
-        update?.let { release ->
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Text(if (release.engineUpdated) "Доступно обновление (вышла новая версия движка)"
-                         else "Доступно обновление")
-                    Row {
-                        TextButton(onClick = { onDownloadUpdate(release) }) { Text("Скачать APK") }
-                        TextButton(onClick = { onSnoozeUpdate(release) }) { Text("Позже") }
+        item {
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(vpnStatus ?: "Отключено", style = MaterialTheme.typography.titleMedium)
+                    if (phase == SessionPhase.CONNECTING || phase == SessionPhase.DISCONNECTING ||
+                        phase == SessionPhase.RECONNECTING) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    Button(
+                        onClick = onConnectClick,
+                        colors = ButtonDefaults.buttonColors(containerColor = buttonColor, contentColor = colors.onPrimary),
+                        enabled = phase != SessionPhase.DISCONNECTING &&
+                            (canDisconnect || (selectedProfile != null && canChangeCatalog)),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)
+                    ) {
+                        Text(buttonLabel, style = MaterialTheme.typography.titleMedium)
                     }
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        if (profiles.isNotEmpty()) {
-            TextButton(enabled = !measuring, onClick = onRefreshLatency) {
-                Text(if (measuring) "Измеряем задержку…" else "Обновить задержку")
-            }
-        }
-        if (profiles.isNotEmpty()) {
-            Text("Выберите сервер:", fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.align(Alignment.Start))
-            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                items(profiles, key = { it.id.toString() }) { entry ->
-                    ProfileRow(
-                        profile = entry.profile,
-                        isSelected = entry.id == selectedId,
-                        enabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING,
-                        result = latencies[entry.id],
-                        measured = latencies.containsKey(entry.id),
-                        onClick = { onSelectProfile(entry.id) }
-                    )
-                }
-            }
-        } else {
-            Spacer(modifier = Modifier.weight(1f))
-        }
-
-        vpnStatus?.let { Text(it) }
-        val catalogMessage = if (loadingCatalog) "Загрузка сохранённых профилей…" else statusMessage
-        Text(catalogMessage, modifier = Modifier.padding(vertical = 12.dp))
-        storageMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-
         if (canDisconnect) {
-            if (traffic == null) Text("Статистика трафика недоступна")
-            else Text("↓ ${traffic.down} КБ/с · ↑ ${traffic.up} КБ/с · ${(traffic.received + traffic.sent) / 1000} КБ за сессию (оценка приложения)")
-        }
-
-        if (selectedProfile?.engine == Engine.FREETURN) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (mode in FreeTurnMode.entries) {
-                    FilterChip(
-                        selected = mode == freeTurnMode,
-                        enabled = canChangeCatalog,
-                        onClick = { onFreeTurnMode(mode) },
-                        label = { Text(if (mode == FreeTurnMode.RELAY) "Relay" else "Direct") }
-                    )
+            item {
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = colors.secondaryContainer)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Трафик за сессию", style = MaterialTheme.typography.labelLarge)
+                        if (traffic == null) Text("Статистика трафика недоступна")
+                        else {
+                            Text("↓ ${traffic.down} КБ/с · ↑ ${traffic.up} КБ/с",
+                                style = MaterialTheme.typography.titleLarge)
+                            Text("${(traffic.received + traffic.sent) / 1000} КБ · оценка приложения",
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                 }
             }
         }
-        TextButton(onClick = onOpenVk) { Text("Сессия VK для FreeTurn") }
-
-        val buttonLabel = when (phase) {
-            SessionPhase.CONNECTING -> "Подключение..."
-            SessionPhase.DISCONNECTING -> "Отключение..."
-            else -> if (canDisconnect) "Отключиться" else "Подключиться"
+        item {
+            val catalogMessage = if (loadingCatalog) "Загрузка сохранённых профилей…" else statusMessage
+            if (catalogMessage.isNotBlank()) Text(catalogMessage, color = colors.onSurfaceVariant)
+            storageMessage?.let { Text(it, color = colors.error) }
         }
-        val buttonColor by animateColorAsState(
-            if (canDisconnect) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-            label = "vpnButtonColor"
-        )
-        Button(
-            onClick = onConnectClick,
-            colors = ButtonDefaults.buttonColors(containerColor = buttonColor),
-            enabled = phase != SessionPhase.DISCONNECTING && (canDisconnect || (selectedProfile != null && canChangeCatalog)),
-            modifier = Modifier.fillMaxWidth().height(64.dp)
-        ) {
-            Crossfade(targetState = buttonLabel, label = "vpnButtonLabel") { label ->
-                Text(label, fontSize = 18.sp)
+        if (selectedProfile?.engine == Engine.FREETURN) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(BYPASS_LABEL, style = MaterialTheme.typography.titleMedium)
+                        for (mode in FreeTurnMode.entries) {
+                            FilterChip(
+                                selected = mode == freeTurnMode,
+                                enabled = canChangeCatalog,
+                                onClick = { onFreeTurnMode(mode) },
+                                label = { Text(if (mode == FreeTurnMode.RELAY) "Через VK" else "Напрямую") }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            Column {
+                OutlinedButton(onClick = onPickFile, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
+                    Text("Загрузить файл")
+                }
+                OutlinedButton(onClick = onPickSubscription, enabled = canChangeCatalog, modifier = Modifier.fillMaxWidth()) {
+                    Text("Импортировать подписку")
+                }
+                if (onCancelSubscription != null) {
+                    TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
+                }
+                if (onClearCatalog != null) {
+                    TextButton(onClick = onClearCatalog) { Text("Очистить сохранённые профили") }
+                }
+                TextButton(onClick = onOpenVk) { Text("Сессия VK") }
+            }
+        }
+        if (profiles.isNotEmpty()) {
+            item {
+                Text("Серверы", style = MaterialTheme.typography.titleLarge)
+                TextButton(enabled = !measuring, onClick = onRefreshLatency) {
+                    Text(if (measuring) "Измеряем задержку…" else "Обновить задержку")
+                }
+            }
+            items(profiles, key = { it.id.toString() }) { entry ->
+                ProfileRow(
+                    profile = entry.profile,
+                    isSelected = entry.id == selectedId,
+                    enabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING,
+                    result = latencies[entry.id],
+                    onClick = { onSelectProfile(entry.id) }
+                )
+            }
+        }
+        update?.let { release ->
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Доступно обновление")
+                        TextButton(onClick = { onDownloadUpdate(release) }) { Text("Скачать APK") }
+                        TextButton(onClick = { onSnoozeUpdate(release) }) { Text("Позже") }
+                    }
+                }
             }
         }
     }
@@ -517,28 +535,31 @@ private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean
 }
 
 @Composable
-private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, result: LatencyResult?, measured: Boolean, onClick: () -> Unit) {
-    val bg = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-    Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), enabled = enabled, onClick = onClick) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(profile.label, fontWeight = FontWeight.Medium)
-            Text(profile.engine.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (measured) {
-                val latency = (result as? LatencyResult.Measured)?.millis
-                val quality = when {
-                    result == LatencyResult.AfterConnection -> "Доступно после подключения"
-                    latency == null -> "Недоступно"
-                    latency < 100 -> "Быстро"
-                    latency < 250 -> "Средне"
-                    else -> "Медленно"
+private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, result: LatencyResult?, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Card(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().semantics { selected = isSelected },
+        colors = CardDefaults.cardColors(containerColor = if (isSelected) colors.primaryContainer else colors.surfaceVariant)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(profileDisplayName(profile.label), style = MaterialTheme.typography.titleMedium)
+            if (isSelected) Text("✓ Выбран", color = colors.primary, style = MaterialTheme.typography.labelMedium)
+            val (text, color) = when (result) {
+                is LatencyResult.Measured -> {
+                    val (quality, indicator) = when {
+                        result.millis < 100 -> "Быстро" to StatusGreen
+                        result.millis < 250 -> "Средне" to StatusAmber
+                        else -> "Медленно" to colors.error
+                    }
+                    "${result.millis} мс · $quality" to indicator
                 }
-                val color = when (quality) {
-                    "Быстро" -> Color(0xFF218044)
-                    "Медленно" -> MaterialTheme.colorScheme.error
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                }
-                Text(latency?.let { "$it мс · $quality" } ?: quality, color = color)
+                LatencyResult.AfterConnection -> "Доступно после подключения" to colors.onSurfaceVariant
+                LatencyResult.Unavailable -> "Недоступно" to colors.onSurfaceVariant
+                null -> "Задержка не измерена" to colors.onSurfaceVariant
             }
+            Text(text, color = color, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

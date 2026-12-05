@@ -10,6 +10,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.lifecycleScope
+import com.onetapvpn.ui.profileDisplayName
 import com.onetapvpn.ui.ProcessProfileCatalog
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -73,7 +74,10 @@ class ServerPickerActivity : ComponentActivity() {
                     }
                     hint.text = "Доступных профилей нет"
                     list.adapter = ArrayAdapter(this@ServerPickerActivity, android.R.layout.simple_list_item_1,
-                        entries.map { if (it.id == state.catalogId) "✓ ${it.profile.label} · активен" else it.profile.label })
+                        entries.map {
+                            val name = profileDisplayName(it.profile.label)
+                            if (it.id == state.catalogId) "✓ $name · активен" else name
+                        })
                     list.setOnItemClickListener { _, _, index, _ ->
                         val id = entries[index].id
                         if (canPick(sessions.value, attempt, id)) AppVpnService.pick(this@ServerPickerActivity, attempt, id)

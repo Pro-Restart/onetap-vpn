@@ -14,14 +14,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class TrustTunnelConnectionError(val notificationMessage: String) {
-    INVALID_LINK("Не удалось разобрать ссылку TrustTunnel."),
-    EMPTY_CONFIG("Конфигурация TrustTunnel пуста."),
-    MALFORMED_CONFIG("Неверный формат конфигурации TrustTunnel."),
-    INVALID_CONFIG("В конфигурации TrustTunnel отсутствуют или неверно заданы обязательные поля."),
-    PERMISSION_REQUIRED("Требуется разрешение Android для TrustTunnel."),
-    NOT_CONFIRMED("TrustTunnel не подтвердил подключение. SDK не сообщил причину."),
-    LOST("TrustTunnel завершил соединение."),
-    RECOVERY_TIMEOUT("TrustTunnel не восстановил соединение в срок.")
+    INVALID_LINK("Не удалось разобрать ссылку подключения."),
+    EMPTY_CONFIG("Настройки подключения пусты."),
+    MALFORMED_CONFIG("Неверный формат настроек подключения."),
+    INVALID_CONFIG("В настройках подключения отсутствуют или неверно заданы обязательные поля."),
+    PERMISSION_REQUIRED("Требуется системное разрешение VPN."),
+    NOT_CONFIRMED("Не удалось подтвердить подключение. Причина неизвестна."),
+    LOST("Соединение с VPN завершилось."),
+    RECOVERY_TIMEOUT("Не удалось восстановить соединение вовремя.")
 }
 
 internal class TrustTunnelConnectionException(val error: TrustTunnelConnectionError) :

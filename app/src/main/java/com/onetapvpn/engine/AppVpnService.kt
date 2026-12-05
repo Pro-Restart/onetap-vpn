@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.ComponentName
 import android.service.quicksettings.TileService
+import com.onetapvpn.ui.profileDisplayName
 import com.onetapvpn.ui.ProcessProfileCatalog
 import com.onetapvpn.ui.notificationSpeed
 import kotlinx.coroutines.flow.asStateFlow
@@ -176,7 +177,7 @@ class AppVpnService : VpnService() {
             val ticket = intent?.getStringExtra(EXTRA_FREETURN_TICKET)
             if (ticket != null) {
                 freeTurnTickets.take(ticket)
-                    ?: throw SessionFailure("Запрос FreeTurn устарел.")
+                    ?: throw SessionFailure("Запрос на подключение устарел.")
             } else {
                 vpnProfile(
                     intent?.getStringExtra(EXTRA_ENGINE),
@@ -265,7 +266,7 @@ class AppVpnService : VpnService() {
 
     private fun updateNotification(state: SessionState, speed: String? = null) {
         val manager = getSystemService(NotificationManager::class.java)
-        val status = listOfNotNull(state.displayText(), state.label).joinToString(" · ")
+        val status = listOfNotNull(state.displayText(), state.label?.let(::profileDisplayName)).joinToString(" · ")
         val notification = buildNotification(
             speed ?: status,
             state.attemptId.takeIf { state.canDisconnect },

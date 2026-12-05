@@ -22,11 +22,11 @@ internal enum class FreeTurnMode(val provider: String, val label: String) {
 }
 
 internal enum class FreeTurnImportError(val message: String) {
-    FORMAT("Повреждённая ссылка FreeTurn."), VERSION("Версия ссылки FreeTurn не поддерживается."),
-    MISSING("В профиле FreeTurn отсутствуют обязательные поля."),
-    OPTION("Параметр профиля FreeTurn не поддерживается."),
-    VALUE("Недопустимое значение в профиле FreeTurn."),
-    TUNNEL("Недопустимый конфиг туннеля FreeTurn.")
+    FORMAT("Повреждённая ссылка."), VERSION("Версия ссылки не поддерживается."),
+    MISSING("В профиле отсутствуют обязательные поля."),
+    OPTION("Параметр профиля не поддерживается."),
+    VALUE("Недопустимое значение в профиле."),
+    TUNNEL("Недопустимый конфиг туннеля.")
 }
 
 internal sealed interface FreeTurnImport {

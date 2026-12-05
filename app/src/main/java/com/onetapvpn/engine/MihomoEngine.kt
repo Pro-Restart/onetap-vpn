@@ -19,12 +19,12 @@ internal object MihomoEngine {
     fun detach(vpn: VpnService) { service.compareAndSet(vpn, null) }
 
     suspend fun prepare(profile: ServerProfile): PreparedVpnSession = withContext(Dispatchers.IO) {
-        val vpn = service.get() ?: throw SessionFailure("Служба Mihomo недоступна.")
+        val vpn = service.get() ?: throw SessionFailure("Служба VPN недоступна.")
         val config = MihomoProfiles.config(profile.rawLink)
-            ?: throw SessionFailure("Некорректный профиль Mihomo.")
+            ?: throw SessionFailure("Некорректный профиль сервера.")
         AndroidMihomoRuntime.checkAvailable()
         if (VpnService.prepare(vpn) != null) throw SessionFailure("Разрешение на VPN не получено.")
-        checked("Mihomo отклонил конфигурацию.") { AndroidMihomoRuntime.validate(config) }
+        checked("Не удалось применить настройки подключения.") { AndroidMihomoRuntime.validate(config) }
         MihomoSession(vpn, config) { service.get() === vpn }
     }
 }
@@ -43,9 +43,9 @@ private class MihomoSession(
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 if (cancelled || !isAttached()) throw CancellationException()
-                checked("Не удалось запустить VPN Mihomo.") {
+                checked("Не удалось запустить VPN.") {
                     val fd = vpn.Builder()
-                        .setSession("OneTap VPN · Mihomo")
+                        .setSession("OneTap VPN")
                         .setMtu(MihomoProfiles.MTU)
                         .addAddress(MihomoProfiles.TUN_ADDRESS, 30)
                         .addRoute("0.0.0.0", 0)
@@ -85,6 +85,6 @@ private inline fun checked(message: String, action: () -> Unit) {
     } catch (_: Exception) {
         throw SessionFailure(message)
     } catch (_: LinkageError) {
-        throw SessionFailure("Не удалось загрузить ядро Mihomo.")
+        throw SessionFailure("Не удалось загрузить компонент VPN.")
     }
 }
