@@ -70,7 +70,7 @@ internal fun ConnectionPanel(
             activeName?.let {
                 Text(it, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
             }
-            val diameter = if (compact) 156.dp else 172.dp
+            val diameter = if (compact) 160.dp else 172.dp
             val buttonColor = if (enabled) color else colors.onSurfaceVariant
             Box(contentAlignment = Alignment.Center) {
                 Surface(

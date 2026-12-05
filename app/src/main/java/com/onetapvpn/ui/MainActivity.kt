@@ -22,13 +22,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onetapvpn.engine.AppVpnService
@@ -38,8 +36,6 @@ import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnMode
-import com.onetapvpn.parser.SubscriptionFailure
-import com.onetapvpn.parser.subscriptionUri
 import com.onetapvpn.profiles.CatalogProfile
 import com.onetapvpn.update.AppRelease
 import com.onetapvpn.update.AppUpdateJob
@@ -168,7 +164,6 @@ class MainActivity : ComponentActivity() {
             var dismissedTag by remember(update.value?.tag) { mutableStateOf<String?>(null) }
             OneTapTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var subscriptionDialog by remember { mutableStateOf(false) }
                     if (vkAuth) {
                         FreeTurnVkDialog(activityWindow = window, onDismiss = { vkAuth = false })
                         return@Surface
@@ -205,7 +200,6 @@ class MainActivity : ComponentActivity() {
                         measuring = measuring,
                         onRefreshLatency = { refresh++ },
                         onPickFile = { filePicker.launch("*/*") },
-                        onPickSubscription = { subscriptionDialog = true },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = { id ->
                             val previous = screen.selected?.id
@@ -229,12 +223,6 @@ class MainActivity : ComponentActivity() {
                         },
                         onOpenVk = { vkAuth = true }
                     )
-                    if (subscriptionDialog) {
-                        SubscriptionDialog(onDismiss = { subscriptionDialog = false }) { url, cleartext ->
-                            subscriptionDialog = false
-                            screen.importSubscription(url, cleartext)
-                        }
-                    }
                     confirmFileHttp?.let { uri ->
                         AlertDialog(
                             onDismissRequest = { confirmFileHttp = null },
@@ -345,7 +333,6 @@ private fun MainScreen(
     loadingCatalog: Boolean,
     canChangeCatalog: Boolean,
     onPickFile: () -> Unit,
-    onPickSubscription: () -> Unit,
     onCancelSubscription: (() -> Unit)?,
     onSelectProfile: (UUID) -> Unit,
     onClearCatalog: (() -> Unit)?,
@@ -364,7 +351,6 @@ private fun MainScreen(
     val current = profiles.firstOrNull { it.id == selectedId }
     val category = remember(current) { current?.let(::profileCategory) }
     val selectionEnabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING
-    var importing by remember { mutableStateOf(false) }
     var selectingServer by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf<ProfileCategory?>(null) }
 
@@ -375,19 +361,7 @@ private fun MainScreen(
                 title = { Text("OneTap VPN", style = MaterialTheme.typography.titleLarge) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 actions = {
-                    Box {
-                        TextButton(onClick = { importing = true }, enabled = canChangeCatalog) { Text("Импорт") }
-                        DropdownMenu(expanded = importing, onDismissRequest = { importing = false }) {
-                            DropdownMenuItem(text = { Text("Импорт подписки") }, onClick = {
-                                importing = false
-                                onPickSubscription()
-                            })
-                            DropdownMenuItem(text = { Text("Загрузить файл") }, onClick = {
-                                importing = false
-                                onPickFile()
-                            })
-                        }
-                    }
+                    TextButton(onClick = onPickFile, enabled = canChangeCatalog) { Text("Загрузить файл") }
                     TextButton(onClick = onOpenVk) { Text("VK") }
                 }
             )
@@ -462,46 +436,4 @@ private fun MainScreen(
         )
     }
     help?.let { ProtocolHelpCard(it, onDismiss = { help = null }) }
-}
-
-@Composable
-private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean) -> Unit) {
-    var input by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    var httpConfirmation by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (httpConfirmation) "Загрузка по HTTP" else "Импорт подписки") },
-        text = {
-            if (httpConfirmation) {
-                Text("URL и ответ будут переданы без шифрования. Продолжить загрузку?")
-            } else {
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it; error = null },
-                    label = { Text("URL подписки") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    isError = error != null,
-                    supportingText = { error?.let { Text(it) } }
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                if (httpConfirmation) {
-                    onImport(input, true)
-                } else {
-                    try {
-                        if (subscriptionUri(input).scheme.equals("http", true)) httpConfirmation = true
-                        else onImport(input, false)
-                    } catch (failure: SubscriptionFailure) {
-                        error = failure.reason.message
-                    }
-                }
-            }) { Text(if (httpConfirmation) "Продолжить" else "Загрузить") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
-    )
 }

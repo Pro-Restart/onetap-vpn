@@ -1,6 +1,7 @@
 package com.onetapvpn.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -10,10 +11,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,10 +62,7 @@ internal fun SelectedServerCard(
 @Composable
 private fun ServerCardDetails(category: ProfileCategory?, latency: LatencyResult?, onHelp: () -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        category?.let {
-            AssistChip(onClick = onHelp, label = { Text(it.title) },
-                trailingIcon = { Text("ⓘ", color = protocolColor(it)) })
-        }
+        category?.let { ProtocolBadge(it, onClick = onHelp) }
         Box(Modifier.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) { LatencyLabel(latency) }
     }
 }
@@ -73,6 +75,7 @@ internal fun ServerSelectionSheet(
     onSelect: (UUID) -> Unit, onClearCatalog: (() -> Unit)?, onDismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    var help by remember { mutableStateOf<ProfileCategory?>(null) }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth().heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.72f),
@@ -94,35 +97,53 @@ internal fun ServerSelectionSheet(
                 val isSelected = entry.id == selectedId
                 val category = remember(entry) { profileCategory(entry) }
                 Surface(
-                    onClick = { onSelect(entry.id) }, enabled = enabled,
-                    modifier = Modifier.fillMaxWidth().semantics { selected = isSelected },
+                    modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.medium,
                     color = if (isSelected) colors.primaryContainer else PanelInset
                 ) {
                     Row(
-                        Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        Modifier.padding(end = if (category != null) 8.dp else 0.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        StatusDot(if (isSelected) colors.primary else colors.outline)
-                        Column {
-                            Text(catalogDisplayName(entry), style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                category?.let {
-                                    Text(it.title, color = protocolColor(it), style = MaterialTheme.typography.labelMedium,
-                                        modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(
+                            Modifier.weight(1f)
+                                .semantics { selected = isSelected }
+                                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Выбрать сервер") {
+                                    onSelect(entry.id)
                                 }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusDot(if (isSelected) colors.primary else colors.outline)
+                            Column {
+                                Text(catalogDisplayName(entry), style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 LatencyLabel(latencies[entry.id], maxLines = 1)
                             }
+                        }
+                        category?.let {
+                            ProtocolBadge(it, onClick = { help = it }, modifier = Modifier.widthIn(max = 160.dp))
                         }
                     }
                 }
             }
         }
+        help?.let { ProtocolHelpCard(it, onDismiss = { help = null }) }
     }
+}
+
+@Composable
+private fun ProtocolBadge(category: ProfileCategory, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val accent = protocolColor(category)
+    AssistChip(
+        onClick = onClick,
+        modifier = modifier,
+        label = { Text(category.title) },
+        trailingIcon = { Text("ⓘ", color = accent) },
+        colors = AssistChipDefaults.assistChipColors(labelColor = accent, containerColor = accent.copy(alpha = 0.08f))
+    )
 }
 
 @Composable
