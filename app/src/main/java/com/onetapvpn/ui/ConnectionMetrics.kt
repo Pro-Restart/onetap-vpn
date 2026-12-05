@@ -6,15 +6,17 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
-import com.onetapvpn.parser.FreeTurnImport
-import com.onetapvpn.parser.FreeTurnLinkParser
-import com.onetapvpn.parser.FreeTurnMode
 import com.adguard.trusttunnel.DeepLink
+import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import java.net.URL
+import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
 
@@ -43,35 +45,84 @@ internal fun physicalNetwork(context: Context): Network? {
     }
 }
 
-internal fun measureProfileLatency(network: Network, profile: ServerProfile): Long? = runCatching {
+internal fun notificationSpeed(display: TrafficDisplay?): String? =
+    display?.let { "↓ ${it.down} КБ/с · ↑ ${it.up} КБ/с (оценка приложения)" }
+
+internal sealed interface LatencyResult {
+    data class Measured(val millis: Long) : LatencyResult
+    object AfterConnection : LatencyResult
+    object Unavailable : LatencyResult
+}
+
+internal fun httpLatency(status: Int, elapsed: Long): LatencyResult =
+    if (status == 204) LatencyResult.Measured(elapsed.coerceAtLeast(1)) else LatencyResult.Unavailable
+
+internal suspend fun probeThroughVpn(context: Context): LatencyResult {
+    val manager = context.getSystemService(ConnectivityManager::class.java) ?: return LatencyResult.Unavailable
+    val vpn = manager.activeNetwork ?: return LatencyResult.Unavailable
+    val caps = manager.getNetworkCapabilities(vpn) ?: return LatencyResult.Unavailable
+    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return LatencyResult.Unavailable
+    if (android.os.Build.VERSION.SDK_INT >= 30 && caps.ownerUid != android.os.Process.myUid())
+        return LatencyResult.Unavailable
+    val connection = try {
+        vpn.openConnection(URL("https://connectivitycheck.gstatic.com/generate_204"), Proxy.NO_PROXY) as HttpURLConnection
+    } catch (_: IOException) {
+        return LatencyResult.Unavailable
+    }
+    val result = measureHttpLatency(connection, android.os.SystemClock::elapsedRealtime)
+    return if (manager.activeNetwork == vpn) result else LatencyResult.Unavailable
+}
+
+internal suspend fun measureHttpLatency(connection: HttpURLConnection, now: () -> Long): LatencyResult =
+    withTimeoutOrNull(5_000) {
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { connection.disconnect() }
+            Dispatchers.IO.dispatch(continuation.context) {
+                if (!continuation.isActive) return@dispatch
+                val result = try {
+                    connection.instanceFollowRedirects = false
+                    connection.useCaches = false
+                    connection.connectTimeout = 2_500
+                    connection.readTimeout = 2_500
+                    val start = now()
+                    httpLatency(connection.responseCode, now() - start)
+                } catch (_: IOException) {
+                    LatencyResult.Unavailable
+                } catch (_: SecurityException) {
+                    LatencyResult.Unavailable
+                } finally {
+                    connection.disconnect()
+                }
+                continuation.resume(result)
+            }
+        }
+    } ?: LatencyResult.Unavailable
+
+internal fun measureProfileLatency(network: Network?, profile: ServerProfile): LatencyResult = runCatching {
     val endpoint = when (profile.engine) {
         Engine.MIHOMO -> {
             val proxy = Load(LoadSettings.builder().setMaxAliasesForCollections(0).setCodePointLimit(1_048_576)
                 .build()).loadFromString(profile.rawLink) as Map<*, *>
-            if (proxy["type"] == "hysteria2" || proxy["transport"] == "UDP") return null
+            if (proxy["type"] == "hysteria2" || proxy["transport"].toString().equals("udp", true))
+                return LatencyResult.AfterConnection
             val port = proxy["port"] ?: proxy["port-range"]?.toString()?.substringBefore('-')
             proxy["server"].toString() to port.toString().toInt()
         }
         Engine.TRUSTTUNNEL -> {
             val endpoint = DeepLink.decode(profile.rawLink).substringAfter("[endpoint]", "").substringBefore("\n[")
-            if (Regex("""upstream_protocol\s*=\s*"http3"""").containsMatchIn(endpoint)) return null
-            val address = Regex("""addresses\s*=\s*\[\s*"([^"]+)"""").find(endpoint)?.groupValues?.get(1) ?: return null
+            if (Regex("""upstream_protocol\s*=\s*"http3"""").containsMatchIn(endpoint)) return LatencyResult.AfterConnection
+            val address = Regex("""addresses\s*=\s*\[\s*"([^"]+)"""").find(endpoint)?.groupValues?.get(1) ?: return LatencyResult.Unavailable
             val uri = URI("tcp://$address")
             uri.host to uri.port
         }
-        Engine.FREETURN -> {
-            val direct = FreeTurnLinkParser.parse(profile.rawLink, FreeTurnMode.DIRECT) as? FreeTurnImport.Valid ?: return null
-            val config = Json.parseToJsonElement(direct.profile.coreConfig).jsonObject
-            if (config["turn"]?.jsonObject?.get("transport")?.jsonPrimitive?.content != "tcp") return null
-            val uri = URI("tcp://${config.getValue("peer").jsonPrimitive.content}")
-            uri.host to uri.port
-        }
-        else -> return null
+        Engine.FREETURN -> return LatencyResult.AfterConnection
+        else -> return LatencyResult.Unavailable
     }
+    if (network == null) return LatencyResult.Unavailable
     val start = android.os.SystemClock.elapsedRealtime()
     val address = network.getAllByName(endpoint.first.removeSurrounding("[", "]")).first()
     network.socketFactory.createSocket().use { socket ->
         socket.connect(InetSocketAddress(address, endpoint.second), 2_500)
     }
-    (android.os.SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
-}.getOrNull()
+    LatencyResult.Measured((android.os.SystemClock.elapsedRealtime() - start).coerceAtLeast(1))
+}.getOrDefault(LatencyResult.Unavailable)

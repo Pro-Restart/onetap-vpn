@@ -8,7 +8,10 @@ import android.content.Context
 import android.content.ComponentName
 import android.service.quicksettings.TileService
 import com.onetapvpn.ui.ProcessProfileCatalog
-import com.onetapvpn.profiles.nextAvailableProfile
+import com.onetapvpn.ui.notificationSpeed
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import android.content.Intent
 import android.net.VpnService
 import android.net.TrafficStats
@@ -44,7 +47,7 @@ class AppVpnService : VpnService() {
         private const val EXTRA_LABEL = "label"
         private const val EXTRA_FREETURN_TICKET = "freeturn_ticket"
         private const val ACTION_DISCONNECT = "com.onetapvpn.action.DISCONNECT"
-        private const val ACTION_NEXT = "com.onetapvpn.action.NEXT"
+        private const val ACTION_PICK = "com.onetapvpn.action.PICK"
         private const val EXTRA_CATALOG_ID = "catalog_id"
         private const val EXTRA_ATTEMPT = "vpn_attempt"
         private val processToken = UUID.randomUUID().toString()
@@ -81,10 +84,8 @@ class AppVpnService : VpnService() {
             }
         }
 
-        @Volatile private var baseline: Pair<Long, TrafficSample>? = null
-
-        internal fun trafficBaseline(attemptId: Long): TrafficSample? =
-            baseline?.takeIf { it.first == attemptId }?.second
+        private val mutableTraffic = MutableStateFlow<SessionTraffic?>(null)
+        internal val traffic = mutableTraffic.asStateFlow()
 
         internal fun states(context: Context) = controller(context).state
 
@@ -96,6 +97,13 @@ class AppVpnService : VpnService() {
                 putExtra(EXTRA_ATTEMPT, attemptId)
             }
 
+        internal fun pickerAttempt(intent: Intent): Long? =
+            intent.data?.takeIf { it.authority == processToken }?.lastPathSegment?.toLongOrNull()
+
+        internal fun pick(context: Context, attempt: Long, id: UUID) {
+            context.startService(attemptIntent(context, attempt, ACTION_PICK).putExtra(EXTRA_CATALOG_ID, id.toString()))
+        }
+
         internal fun stop(context: Context, attemptId: Long) {
             context.startService(attemptIntent(context, attemptId))
         }
@@ -104,6 +112,10 @@ class AppVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var binding: VpnServiceBinding
+    private var baseline: Pair<Long, TrafficSample>? = null
+
+    private fun trafficSample() = TrafficSample(SystemClock.elapsedRealtime(),
+        TrafficStats.getUidRxBytes(Process.myUid()), TrafficStats.getUidTxBytes(Process.myUid()))
 
     override fun onCreate() {
         super.onCreate()
@@ -118,10 +130,9 @@ class AppVpnService : VpnService() {
             override fun showState(state: SessionState) {
                 val attempt = state.attemptId
                 if (attempt != null && baseline?.first != attempt && state.canDisconnect) {
-                    baseline = attempt to TrafficSample(SystemClock.elapsedRealtime(),
-                        TrafficStats.getUidRxBytes(Process.myUid()), TrafficStats.getUidTxBytes(Process.myUid()))
+                    baseline = attempt to trafficSample()
                 }
-                updateNotification(state)
+                monitorSpeed(state)
                 TileService.requestListeningState(this@AppVpnService, ComponentName(this@AppVpnService, OneTapVpnTileService::class.java))
             }
 
@@ -130,6 +141,8 @@ class AppVpnService : VpnService() {
             }
 
             override fun removeForeground() {
+                speedJob?.cancel()
+                mutableTraffic.value = null
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 TileService.requestListeningState(this@AppVpnService, ComponentName(this@AppVpnService, OneTapVpnTileService::class.java))
             }
@@ -147,17 +160,14 @@ class AppVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        if (intent?.action == ACTION_NEXT) {
+        if (intent?.action == ACTION_PICK) {
             val state = states(this).value
-            if (intent.data?.authority == processToken && state.canDisconnect &&
-                state.attemptId == intent.getLongExtra(EXTRA_ATTEMPT, -1)) {
-                val catalog = ProcessProfileCatalog.get(application)
-                var profile: ServerProfile? = null
-                val next = nextAvailableProfile(catalog.profiles, state.catalogId ?: catalog.selected?.id) { entry ->
-                    profile = entry.backgroundProfile(this, catalog.freeTurnMode)
-                    profile != null
-                }
-                if (next != null && binding.start(startId, state.attemptId) { profile }) catalog.select(next.id)
+            val catalog = ProcessProfileCatalog.get(application)
+            val id = intent.getStringExtra(EXTRA_CATALOG_ID)
+            val chosen = if (catalog.canChangeCatalog) catalog.profiles.find { it.id.toString() == id } else null
+            if (canPick(state, pickerAttempt(intent), chosen?.id) && chosen != null) {
+                val profile = chosen.backgroundProfile(this, catalog.freeTurnMode)
+                if (profile != null && binding.start(startId, state.attemptId) { profile }) catalog.select(chosen.id)
             } else if (!state.canDisconnect) binding.stopAttempt(startId, null)
             return START_NOT_STICKY
         }
@@ -201,25 +211,29 @@ class AppVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(text: String, attemptId: Long? = null): Notification {
+    private fun buildNotification(text: String, attemptId: Long? = null, title: String = "OneTap VPN"): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("OneTap VPN")
+            .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .apply {
                 if (attemptId != null) {
                     val stop = PendingIntent.getService(
                         this@AppVpnService, 0, attemptIntent(this@AppVpnService, attemptId),
                         PendingIntent.FLAG_IMMUTABLE
                     )
-                    val next = PendingIntent.getService(
-                        this@AppVpnService, 0, attemptIntent(this@AppVpnService, attemptId, ACTION_NEXT),
+                    val next = PendingIntent.getActivity(
+                        this@AppVpnService, 0, Intent(this@AppVpnService, ServerPickerActivity::class.java).apply {
+                            data = attemptIntent(this@AppVpnService, attemptId).data
+                        },
                         PendingIntent.FLAG_IMMUTABLE
                     )
                     addAction(android.R.drawable.ic_media_next, "Сменить", next)
@@ -229,10 +243,34 @@ class AppVpnService : VpnService() {
             .build()
     }
 
-    private fun updateNotification(state: SessionState) {
+    private var speedJob: Job? = null
+
+    private fun monitorSpeed(state: SessionState) {
+        speedJob?.cancel()
+        updateNotification(state)
+        mutableTraffic.value = null
+        val attempt = state.attemptId ?: return
+        if (state.phase != SessionPhase.CONNECTED) return
+        speedJob = scope.launch {
+            val start = baseline?.takeIf { it.first == attempt }?.second ?: trafficSample()
+            var shown: String? = null
+            sampleTraffic(attempt, start, { states(this@AppVpnService).value == state }, ::trafficSample).collect {
+                mutableTraffic.value = it
+                val speed = notificationSpeed(it.display)
+                if (shown != speed) updateNotification(state, speed)
+                shown = speed
+            }
+        }
+    }
+
+    private fun updateNotification(state: SessionState, speed: String? = null) {
         val manager = getSystemService(NotificationManager::class.java)
-        val text = listOfNotNull(state.displayText(), state.label).joinToString(" · ")
-        val notification = buildNotification(text, state.attemptId.takeIf { state.canDisconnect })
+        val status = listOfNotNull(state.displayText(), state.label).joinToString(" · ")
+        val notification = buildNotification(
+            speed ?: status,
+            state.attemptId.takeIf { state.canDisconnect },
+            if (speed == null) "OneTap VPN" else status
+        )
         try {
             manager?.notify(NOTIFICATION_ID, notification)
         } catch (_: SecurityException) {

@@ -25,7 +25,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <activity android:name=".engine.ServerPickerActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="com.onetapvpn.picker"
+            android:theme="@android:style/Theme.Material.Dialog.Alert" />
 
         <service
             android:name=".engine.OneTapVpnTileService"

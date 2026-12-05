@@ -1,9 +1,6 @@
 package com.onetapvpn.ui
 
 import android.Manifest
-import android.net.TrafficStats
-import android.os.Process
-import android.os.SystemClock
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.Crossfade
 import androidx.compose.ui.graphics.Color
@@ -129,46 +126,41 @@ class MainActivity : ComponentActivity() {
                     if (!session.value.canDisconnect) requestConnect()
                 }
             }
-            var latencies by remember(screen.profiles) { mutableStateOf<Map<UUID, Long?>>(emptyMap()) }
-            var refresh by remember { mutableIntStateOf(0) }
-            var measuring by remember { mutableStateOf(false) }
             val entries = screen.profiles
-            LaunchedEffect(refresh, entries) {
-                latencies = emptyMap()
-                if (refresh == 0) return@LaunchedEffect
-                measuring = true
+            val snapshot = current
+            var refresh by remember(entries, snapshot) { mutableIntStateOf(0) }
+            var latencies by remember(entries, snapshot, refresh) { mutableStateOf<Map<UUID, LatencyResult>>(emptyMap()) }
+            var measuring by remember(entries, snapshot, refresh) { mutableStateOf(refresh > 0) }
+            LaunchedEffect(refresh, entries, snapshot) {
                 try {
-                    val network = physicalNetwork(applicationContext)
-                    if (network != null) {
-                        val slots = Semaphore(4)
-                        val results = withContext(Dispatchers.IO) {
-                            entries.map { entry ->
-                                async { slots.withPermit { entry.id to measureProfileLatency(network, entry.profile) } }
-                            }.awaitAll().toMap()
-                        }
-                        if (physicalNetwork(applicationContext) == network) latencies = results
+                    val requested = refresh > 0
+                    val network = if (requested) physicalNetwork(applicationContext) else null
+                    val slots = Semaphore(4)
+                    val results = withContext(Dispatchers.IO) {
+                        entries.map { entry ->
+                            async {
+                                slots.withPermit {
+                                    val active = snapshot.phase == SessionPhase.CONNECTED && snapshot.catalogId == entry.id
+                                    val result = when {
+                                        active && requested -> probeThroughVpn(applicationContext)
+                                        active -> null
+                                        else -> measureProfileLatency(network, entry.profile)
+                                            .takeIf { requested || it == LatencyResult.AfterConnection }
+                                    }
+                                    result?.let { entry.id to it }
+                                }
+                            }
+                        }.awaitAll().filterNotNull().toMap()
+                    }
+                    if (session.value == snapshot && (!requested || physicalNetwork(applicationContext) == network)) {
+                        latencies = results
                     }
                 } finally {
                     measuring = false
                 }
             }
-            val traffic by produceState<TrafficDisplay?>(null, current.attemptId, current.canDisconnect) {
-                value = null
-                if (!current.canDisconnect) return@produceState
-                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                    fun sample() = TrafficSample(SystemClock.elapsedRealtime(),
-                        TrafficStats.getUidRxBytes(Process.myUid()), TrafficStats.getUidTxBytes(Process.myUid()))
-                    var baseline = current.attemptId?.let(AppVpnService::trafficBaseline) ?: sample()
-                    var previous = sample()
-                    while (true) {
-                        delay(1_000)
-                        val now = sample()
-                        value = trafficDelta(baseline, previous, now)
-                        if (value == null) baseline = now
-                        previous = now
-                    }
-                }
-            }
+            val trafficSample by AppVpnService.traffic.collectAsState()
+            val traffic = trafficSample?.takeIf { it.attemptId == current.attemptId && current.phase == SessionPhase.CONNECTED }?.display
             val update = produceState(updates.visible()) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (true) {
@@ -374,7 +366,7 @@ private fun MainScreen(
     phase: SessionPhase,
     canDisconnect: Boolean,
     traffic: TrafficDisplay?,
-    latencies: Map<UUID, Long?>,
+    latencies: Map<UUID, LatencyResult>,
     measuring: Boolean,
     onRefreshLatency: () -> Unit
 ) {
@@ -427,7 +419,7 @@ private fun MainScreen(
                         profile = entry.profile,
                         isSelected = entry.id == selectedId,
                         enabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING,
-                        latency = latencies[entry.id],
+                        result = latencies[entry.id],
                         measured = latencies.containsKey(entry.id),
                         onClick = { onSelectProfile(entry.id) }
                     )
@@ -525,14 +517,16 @@ private fun SubscriptionDialog(onDismiss: () -> Unit, onImport: (String, Boolean
 }
 
 @Composable
-private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, latency: Long?, measured: Boolean, onClick: () -> Unit) {
+private fun ProfileRow(profile: ServerProfile, isSelected: Boolean, enabled: Boolean, result: LatencyResult?, measured: Boolean, onClick: () -> Unit) {
     val bg = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
     Surface(color = bg, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), enabled = enabled, onClick = onClick) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(profile.label, fontWeight = FontWeight.Medium)
             Text(profile.engine.name, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (measured) {
+                val latency = (result as? LatencyResult.Measured)?.millis
                 val quality = when {
+                    result == LatencyResult.AfterConnection -> "Доступно после подключения"
                     latency == null -> "Недоступно"
                     latency < 100 -> "Быстро"
                     latency < 250 -> "Средне"
