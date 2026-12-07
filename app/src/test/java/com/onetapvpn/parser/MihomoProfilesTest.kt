@@ -11,6 +11,30 @@ import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
 
 class MihomoProfilesTest {
+    @Test fun cachedRoscomProvidersAreEmittedInRoutingOrder() {
+        val raw = LinkParser.parse("hysteria2://synthetic@edge.example.invalid:443").single().rawLink
+        val names = listOf("category-ads", "private", "category-ru", "github", "twitch", "twitch-ads", "direct-ips")
+        val cached = names.associateWith { java.io.File("no_backup/roscomvpn-rules/$it.mrs") }
+        val sites = com.onetapvpn.routing.SiteBypassSettings(customDomains = setOf("example.org"))
+        val yaml = requireNotNull(MihomoProfiles.config(raw, sites, cached))
+        val config = Load(LoadSettings.builder().build()).loadFromString(yaml) as Map<*, *>
+        val providers = config["rule-providers"] as Map<*, *>
+        val directIps = providers["direct-ips"] as Map<*, *>
+        assertEquals("ipcidr", directIps["behavior"])
+        assertEquals(86400, directIps["interval"])
+        assertEquals(names.toSet(), providers.keys)
+        val rules = config["rules"] as List<*>
+        assertEquals("RULE-SET,category-ads,REJECT", rules.first())
+        assertTrue(rules.indexOf("DOMAIN-SUFFIX,example.org,DIRECT") < rules.indexOf("RULE-SET,category-ru,DIRECT"))
+        assertTrue(rules.indexOf("RULE-SET,twitch-ads,PROXY") < rules.indexOf("RULE-SET,twitch,DIRECT"))
+        assertTrue(rules.indexOf("RULE-SET,direct-ips,DIRECT") < rules.indexOf("RULE-SET,github,PROXY"))
+        assertEquals("MATCH,PROXY", rules.last())
+        val fallback = Load(LoadSettings.builder().build())
+            .loadFromString(requireNotNull(MihomoProfiles.config(raw, sites))) as Map<*, *>
+        assertFalse("rule-providers" in fallback)
+        assertTrue("DOMAIN-SUFFIX,ozon.ru,DIRECT" in (fallback["rules"] as List<*>))
+    }
+
     @Test fun vlessRealityPreservesVisionAndHybridKeyExchange() {
         val link = "vless://00000000-0000-4000-8000-000000000001@edge.example.invalid:443" +
             "?security=reality&type=tcp&flow=xtls-rprx-vision&sni=front.example.invalid&fp=chrome" +
@@ -29,13 +53,13 @@ class MihomoProfilesTest {
         assertEquals(false, tun["auto-route"])
         assertEquals(listOf("any:53"), tun["dns-hijack"])
         val dns = config["dns"] as Map<*, *>
-        assertEquals(listOf("https://1.1.1.1/dns-query#PROXY"), dns["nameserver"])
-        assertEquals(listOf("https://1.1.1.1/dns-query#DIRECT"), dns["proxy-server-nameserver"])
+        assertEquals(listOf("https://8.8.8.8/dns-query#PROXY"), dns["nameserver"])
+        assertEquals(listOf("https://77.88.8.8/dns-query#DIRECT"), dns["proxy-server-nameserver"])
         val rules = config["rules"] as List<*>
         assertEquals("MATCH,PROXY", rules.last())
-        for (domain in listOf("ozone.ru", "wbstatic.net", "yastatic.net", "vkusercdn.net", "ru", "xn--p1ai")) {
+        for (domain in listOf("ozon.ru", "yandex.ru", "ya.ru", "ozone.ru", "wbstatic.net", "yastatic.net", "vkusercdn.net", "ru", "xn--p1ai")) {
             assertTrue("DOMAIN-SUFFIX,$domain,DIRECT" in rules.dropLast(1))
-            assertEquals("https://1.1.1.1/dns-query#DIRECT", (dns["nameserver-policy"] as Map<*, *>)["+.$domain"])
+            assertEquals("https://77.88.8.8/dns-query#DIRECT", (dns["nameserver-policy"] as Map<*, *>)["+.$domain"])
         }
         assertTrue(rules.none { it.toString().startsWith("GEO") || it.toString().startsWith("RULE-SET") })
     }

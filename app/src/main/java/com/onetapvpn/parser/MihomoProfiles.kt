@@ -1,6 +1,8 @@
 package com.onetapvpn.parser
 
 import com.onetapvpn.routing.SiteBypassSettings
+import com.onetapvpn.routing.RoscomRuleSets
+import java.io.File
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
@@ -58,9 +60,12 @@ internal object MihomoProfiles {
             .mapIndexed { index, proxy -> profile(proxy, firstIndex + index) }
     }.getOrDefault(emptyList())
 
-    fun config(payload: String, sites: SiteBypassSettings = SiteBypassSettings()): String? {
+    fun config(payload: String, sites: SiteBypassSettings = SiteBypassSettings(),
+        cachedRules: Map<String, File> = emptyMap()): String? {
         val proxy = runCatching { sanitize(readYaml(payload) as Map<*, *>) }.getOrNull() ?: return null
-        val bootstrap = "https://1.1.1.1/dns-query#DIRECT"
+        val bootstrap = "https://77.88.8.8/dns-query#DIRECT"
+        val remote = "https://8.8.8.8/dns-query#PROXY"
+        val providers = RoscomRuleSets.providers(cachedRules)
         return dump(linkedMapOf(
             "mode" to "rule",
             "ipv6" to false,
@@ -83,13 +88,16 @@ internal object MihomoProfiles {
                 "fake-ip-filter" to emptyList<String>(),
                 "default-nameserver" to listOf(bootstrap),
                 "proxy-server-nameserver" to listOf(bootstrap),
-                "nameserver-policy" to sites.nameserverPolicy(bootstrap, "https://1.1.1.1/dns-query#PROXY"),
-                "nameserver" to listOf("https://1.1.1.1/dns-query#PROXY")
+                "direct-nameserver" to listOf(bootstrap),
+                "nameserver-policy" to sites.nameserverPolicy(bootstrap, remote),
+                "nameserver" to listOf(remote)
             ),
             "proxies" to listOf(proxy),
             "proxy-groups" to listOf(mapOf("name" to "PROXY", "type" to "select", "proxies" to listOf("onetap"))),
-            "rules" to sites.mihomoRules
-        ))
+            "rules" to RoscomRuleSets.rules(sites, providers.keys)
+        ).apply {
+            if (providers.isNotEmpty()) put("rule-providers", providers)
+        })
     }
 
     private fun profile(proxy: Map<String, Any>, index: Int, name: String? = null): ServerProfile {

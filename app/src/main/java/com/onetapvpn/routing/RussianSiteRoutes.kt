@@ -3,8 +3,8 @@ package com.onetapvpn.routing
 internal object RussianSiteRoutes {
     // Packaged with the app so startup requires neither GeoIP nor GeoSite downloads.
     val domains = listOf(
-        "ru", "xn--p1ai", "ozone.ru", "ozoncdn.ru", "wb.ru", "wbstatic.net",
-        "yandex.com", "yandex.net", "yastatic.net", "vk.com", "vk.ru", "vkusercdn.net",
+        "ru", "xn--p1ai", "ozon.ru", "ozone.ru", "ozoncdn.ru", "wb.ru", "wbstatic.net",
+        "yandex.ru", "ya.ru", "yandex.com", "yandex.net", "yastatic.net", "vk.com", "vk.ru", "vkusercdn.net",
         "userapi.com", "vk-cdn.net", "mail.ru", "imgsmail.ru", "mycdn.me",
         "sberbank.ru", "tbank.ru", "tinkoff.ru", "gosuslugi.ru", "avito.ru",
         "avito.st", "2gis.com", "kinopoisk.ru"
@@ -16,7 +16,8 @@ internal object RussianSiteRoutes {
     // Mail.ru: https://stat.ripe.net/94.100.176.0%2F20
     val prefixes = listOf(
         "5.255.192.0/18", "77.88.0.0/18", "87.250.224.0/19", "93.158.128.0/18",
-        "213.180.192.0/19", "2a02:6b8::/29", "87.240.128.0/18", "185.32.248.0/22", "94.100.176.0/20"
+        "213.180.192.0/19", "2a02:6b8::/29", "87.240.128.0/18", "185.32.248.0/22", "94.100.176.0/20",
+        "185.73.192.0/22", "37.9.64.0/18", "37.140.128.0/18"
     )
 
 }

@@ -6,6 +6,7 @@ import android.util.Log
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.MihomoProfiles
 import com.onetapvpn.routing.AppBypassRepository
+import com.onetapvpn.routing.RoscomRuleCache
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -21,11 +22,17 @@ internal object MihomoEngine {
 
     suspend fun prepare(profile: ServerProfile): PreparedVpnSession = withContext(Dispatchers.IO) {
         val vpn = service.get() ?: throw SessionFailure("Служба VPN недоступна.")
-        val config = MihomoProfiles.config(profile.rawLink, AppBypassRepository.get(vpn).settings.value.sites)
+        val sites = AppBypassRepository.get(vpn).settings.value.sites
+        val fallback = MihomoProfiles.config(profile.rawLink, sites)
             ?: throw SessionFailure("Некорректный профиль сервера.")
         AndroidMihomoRuntime.checkAvailable()
         if (VpnService.prepare(vpn) != null) throw SessionFailure("Разрешение на VPN не получено.")
-        checked("Не удалось применить настройки подключения.") { AndroidMihomoRuntime.validate(config) }
+        val cached = RoscomRuleCache.cachedAndRefresh(vpn)
+        val extended = if (cached.isEmpty()) null else MihomoProfiles.config(profile.rawLink, sites, cached)
+        val config = extended?.takeIf { runCatching { AndroidMihomoRuntime.validate(it) }.isSuccess }
+            ?: fallback.also {
+                checked("Не удалось применить настройки подключения.") { AndroidMihomoRuntime.validate(it) }
+            }
         MihomoSession(vpn, config) { service.get() === vpn }
     }
 }
