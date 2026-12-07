@@ -381,8 +381,14 @@ private fun MainScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 actions = {
                     TextButton(onClick = onPickFile, enabled = canChangeCatalog) { Text("Загрузить файл") }
-                    TextButton(onClick = onOpenBypass, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                        BadgedBox(badge = { Badge { Text(bypassCount.toString()) } }) { Text("Обход РФ") }
+                    FilledTonalButton(
+                        onClick = onOpenBypass,
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Обход", maxLines = 1)
+                            Text("· $bypassCount", maxLines = 1)
+                        }
                     }
                     TextButton(onClick = onOpenVk, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("VK") }
                 }

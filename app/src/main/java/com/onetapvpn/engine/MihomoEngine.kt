@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.MihomoProfiles
+import com.onetapvpn.routing.AppBypassRepository
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +21,7 @@ internal object MihomoEngine {
 
     suspend fun prepare(profile: ServerProfile): PreparedVpnSession = withContext(Dispatchers.IO) {
         val vpn = service.get() ?: throw SessionFailure("Служба VPN недоступна.")
-        val config = MihomoProfiles.config(profile.rawLink)
+        val config = MihomoProfiles.config(profile.rawLink, AppBypassRepository.get(vpn).settings.value.sites)
             ?: throw SessionFailure("Некорректный профиль сервера.")
         AndroidMihomoRuntime.checkAvailable()
         if (VpnService.prepare(vpn) != null) throw SessionFailure("Разрешение на VPN не получено.")

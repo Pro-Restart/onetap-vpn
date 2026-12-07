@@ -31,7 +31,13 @@ class MihomoProfilesTest {
         val dns = config["dns"] as Map<*, *>
         assertEquals(listOf("https://1.1.1.1/dns-query#PROXY"), dns["nameserver"])
         assertEquals(listOf("https://1.1.1.1/dns-query#DIRECT"), dns["proxy-server-nameserver"])
-        assertEquals(listOf("DOMAIN-SUFFIX,ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT", "MATCH,PROXY"), config["rules"])
+        val rules = config["rules"] as List<*>
+        assertEquals("MATCH,PROXY", rules.last())
+        for (domain in listOf("ozone.ru", "wbstatic.net", "yastatic.net", "vkusercdn.net", "ru", "xn--p1ai")) {
+            assertTrue("DOMAIN-SUFFIX,$domain,DIRECT" in rules.dropLast(1))
+            assertEquals("https://1.1.1.1/dns-query#DIRECT", (dns["nameserver-policy"] as Map<*, *>)["+.$domain"])
+        }
+        assertTrue(rules.none { it.toString().startsWith("GEO") || it.toString().startsWith("RULE-SET") })
     }
 
     @Test fun hysteriaSalamanderKeepsEncodedCredentialsAndAlpn() {

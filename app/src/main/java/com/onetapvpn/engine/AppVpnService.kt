@@ -168,8 +168,12 @@ class AppVpnService : VpnService() {
                 delay(250)
                 val eligible = withContext(Dispatchers.IO) { bypass.packages().map { it.packageName } }
                 val changed = previous.excludedPackages(eligible) != current.excludedPackages(eligible)
+                val sitesChanged = previous.sites.mihomoRules != current.sites.mihomoRules
+                val prefixesChanged = previous.sites.trustTunnelPrefixes != current.sites.trustTunnelPrefixes
                 previous = current
-                if (changed) binding.restartForAppBypass()
+                if (changed || sitesChanged || prefixesChanged) {
+                    binding.restartForAppBypass(changed, sitesChanged, prefixesChanged)
+                }
             }
         }
     }

@@ -7,6 +7,7 @@ import com.adguard.trusttunnel.DeepLink
 import com.adguard.trusttunnel.VpnService as TrustTunnelVpnService
 import com.adguard.trusttunnel.VpnConfigStorage
 import java.io.File
+import com.onetapvpn.routing.AppBypassRepository
 import kotlinx.coroutines.Dispatchers
 
 internal class TrustTunnelEngine(context: Context) {
@@ -44,7 +45,9 @@ internal class TrustTunnelEngine(context: Context) {
         override fun start(id: Long, config: String) {
             Log.d(TAG, "Starting TrustTunnel (prepared config length=${config.length})")
             try {
-                TrustTunnelVpnService.start(context, config, fallIntoRecovery = false)
+                // SDK 1.3.0 VpnService.kt:314,324 supports CIDR exclusions only.
+                val routingConfig = addTrustTunnelRouteExclusions(config, AppBypassRepository.get(context).settings.value.sites.trustTunnelPrefixes)
+                TrustTunnelVpnService.start(context, routingConfig, fallIntoRecovery = false)
             } finally {
                 // The explicit SDK start intent already carries the configuration.
                 VpnConfigStorage(context).clear()

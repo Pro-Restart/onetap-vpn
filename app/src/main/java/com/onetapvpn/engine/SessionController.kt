@@ -131,10 +131,15 @@ internal class SessionController(
         connectInQueue(owner, profile, expectedAttempt)
     }
 
-    fun restartForAppBypass(owner: Owner) = enqueue {
+    fun restartForAppBypass(owner: Owner, apps: Boolean = true, sites: Boolean = false, prefixes: Boolean = false) = enqueue {
         val attempt = active ?: return@enqueue
-        if (pending != null || next != null || attempt.candidate.request.engine !in setOf(Engine.MIHOMO, Engine.FREETURN))
-            return@enqueue
+        val needsRestart = when (attempt.candidate.request.engine) {
+            Engine.MIHOMO -> apps || sites
+            Engine.FREETURN -> apps
+            Engine.TRUSTTUNNEL -> prefixes
+            else -> false
+        }
+        if (!needsRestart || pending != null || next != null) return@enqueue
         connectInQueue(owner, attempt.candidate.request.profile, attempt.id)
     }
 

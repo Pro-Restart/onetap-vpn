@@ -58,8 +58,8 @@ internal class VpnServiceBinding(
         }
     }
 
-    fun restartForAppBypass() {
-        if (foreground && !closing && canUpdateService()) controller.restartForAppBypass(owner)
+    fun restartForAppBypass(apps: Boolean, sites: Boolean, prefixes: Boolean) {
+        if (foreground && !closing && canUpdateService()) controller.restartForAppBypass(owner, apps, sites, prefixes)
     }
 
     fun stop(id: Int = startId) {

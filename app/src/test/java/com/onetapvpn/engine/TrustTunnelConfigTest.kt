@@ -25,6 +25,24 @@ class TrustTunnelConfigTest {
         mtu_size = 1400
     """.trimIndent()
 
+    @Test fun mergesRouteExclusionsWithoutChangingOtherConfiguration() {
+        val base = (buildTrustTunnelConfig(syntheticTrustTunnelEndpoint) as TrustTunnelConfigResult.Ready).toml
+        val routes = listOf("192.0.2.0/24", "2001:db8::/32", "10.0.0.0/8")
+        val merged = addTrustTunnelRouteExclusions(base, routes)
+        val before = checkNotNull(VpnServiceConfig.parseToml(base))
+        val after = checkNotNull(VpnServiceConfig.parseToml(merged))
+        assertEquals((before.listener.tun.excludedRoutes + routes).distinct(), after.listener.tun.excludedRoutes)
+        assertEquals(before.listener.tun.includedRoutes, after.listener.tun.includedRoutes)
+        assertEquals(before.listener.tun.mtuSize, after.listener.tun.mtuSize)
+        val parser = TomlParser(TomlInputConfig())
+        assertEquals(
+            parser.parseString(base).children.single { it.name == "endpoint" }.prettyStr(),
+            parser.parseString(merged).children.single { it.name == "endpoint" }.prettyStr()
+        )
+        assertEquals(merged, addTrustTunnelRouteExclusions(merged, routes))
+        assertEquals(base, addTrustTunnelRouteExclusions(base, emptyList()))
+    }
+
     @Test
     fun addsDefaultsAndPreservesEndpointValues() {
         val completed = readyConfig(syntheticTrustTunnelEndpoint)

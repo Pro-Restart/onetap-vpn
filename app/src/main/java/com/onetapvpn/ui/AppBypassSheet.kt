@@ -20,6 +20,8 @@ import androidx.core.graphics.drawable.toBitmap
 import com.onetapvpn.routing.AppBypassRepository
 import com.onetapvpn.routing.AppBypassSettings
 import com.onetapvpn.routing.RussianAppDetector
+import com.onetapvpn.routing.RussianSiteRoutes
+import com.onetapvpn.routing.normalizeBypassDomain
 import java.text.Collator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,6 +44,7 @@ internal fun AppBypassSheet(
     onDismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    var tab by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
     val filtered = remember(apps, settings, search) {
         val collator = Collator.getInstance()
@@ -50,55 +53,130 @@ internal fun AppBypassSheet(
                 .thenComparator { a, b -> collator.compare(a.label, b.label) }.thenBy { it.packageName })
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
-        LazyColumn(
-            Modifier.fillMaxWidth().fillMaxHeight(0.9f),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            item {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.9f)) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                 Text("Обход РФ", style = MaterialTheme.typography.titleLarge)
-                Text("Исключения приложений действуют для Mihomo и FreeTurn. TrustTunnel 1.3.0 управляет своим VPN отдельно.",
+                Text("Выбранные приложения и российские сайты открываются напрямую без VPN, если подключение поддерживает такой обход.",
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
-            item {
-                Row(
-                    Modifier.fillMaxWidth().toggleable(settings.autoBypassRussianApps, role = Role.Switch) { checked ->
-                        update { it.copy(autoBypassRussianApps = checked) }
-                    }.padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Автоматически пускать РФ-приложения мимо VPN", Modifier.weight(1f))
-                    Switch(checked = settings.autoBypassRussianApps, onCheckedChange = null)
-                }
-                TextButton(onClick = { update { AppBypassSettings() } }) { Text("Сбросить к автовыбору") }
-                OutlinedTextField(
-                    value = search, onValueChange = { search = it },
-                    label = { Text("Название приложения или пакет") }, modifier = Modifier.fillMaxWidth(), singleLine = true
-                )
+            TabRow(selectedTabIndex = tab) {
+                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Приложения") })
+                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Сайты") })
             }
-            if (filtered.isEmpty()) item { Text("Приложения не найдены", color = colors.onSurfaceVariant) }
-            items(filtered, key = { it.packageName }) { app ->
-                val selected = settings.isExcluded(app.packageName)
-                Surface(shape = MaterialTheme.shapes.medium, color = PanelInset) {
-                    Row(
-                        Modifier.fillMaxWidth().toggleable(selected, role = Role.Checkbox) { checked ->
-                            update { it.withExclusion(app.packageName, checked) }
-                        }.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        AppIcon(app)
-                        Column(Modifier.weight(1f)) {
-                            Text(app.label, style = MaterialTheme.typography.titleSmall)
-                            Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                            if (RussianAppDetector.matches(app.packageName)) {
-                                Text("Авто · РФ", style = MaterialTheme.typography.labelSmall, color = colors.primary)
+            if (tab == 1) {
+                SiteBypassList(settings, update)
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        Row(
+                            Modifier.fillMaxWidth().toggleable(settings.autoBypassRussianApps, role = Role.Switch) { checked ->
+                                update { it.copy(autoBypassRussianApps = checked) }
+                            }.padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Автоматически пускать РФ-приложения мимо VPN", Modifier.weight(1f))
+                            Switch(checked = settings.autoBypassRussianApps, onCheckedChange = null)
+                        }
+                        TextButton(onClick = { update { AppBypassSettings(sites = it.sites) } }) { Text("Сбросить к автовыбору") }
+                        OutlinedTextField(
+                            value = search, onValueChange = { search = it },
+                            label = { Text("Название приложения или пакет") }, modifier = Modifier.fillMaxWidth(), singleLine = true
+                        )
+                    }
+                    if (filtered.isEmpty()) item { Text("Приложения не найдены", color = colors.onSurfaceVariant) }
+                    items(filtered, key = { it.packageName }) { app ->
+                        val selected = settings.isExcluded(app.packageName)
+                        Surface(shape = MaterialTheme.shapes.medium, color = PanelInset) {
+                            Row(
+                                Modifier.fillMaxWidth().toggleable(selected, role = Role.Checkbox) { checked ->
+                                    update { it.withExclusion(app.packageName, checked) }
+                                }.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AppIcon(app)
+                                Column(Modifier.weight(1f)) {
+                                    Text(app.label, style = MaterialTheme.typography.titleSmall)
+                                    Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                    if (RussianAppDetector.matches(app.packageName)) {
+                                        Text("Авто · РФ", style = MaterialTheme.typography.labelSmall, color = colors.primary)
+                                    }
+                                }
+                                Checkbox(selected, onCheckedChange = null)
                             }
                         }
-                        Checkbox(selected, onCheckedChange = null)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SiteBypassList(
+    settings: AppBypassSettings,
+    update: ((AppBypassSettings) -> AppBypassSettings) -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    var invalid by remember { mutableStateOf(false) }
+    val sites = settings.sites
+    LazyColumn(
+        Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item {
+            Row(
+                Modifier.fillMaxWidth().toggleable(sites.automatic, role = Role.Switch) { checked ->
+                    update { it.copy(sites = it.sites.copy(automatic = checked)) }
+                }.padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Автоматически пускать сайты РФ и их CDN напрямую", Modifier.weight(1f))
+                Switch(sites.automatic, onCheckedChange = null)
+            }
+            Text("Правила по доменам доступны для подключений с поддержкой маршрутизации сайтов. Для подключений с IP-маршрутами автоподбор использует встроенный список подсетей.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(
+                value = input, onValueChange = { input = it; invalid = false },
+                modifier = Modifier.fillMaxWidth(), singleLine = true, isError = invalid,
+                label = { Text("Ваш домен или URL") },
+                supportingText = { if (invalid) Text("Введите домен, например example.com") }
+            )
+            Button(onClick = {
+                val domain = normalizeBypassDomain(input)
+                if (domain == null) invalid = true
+                else {
+                    update { it.copy(sites = it.sites.withDomain(domain) ?: it.sites) }
+                    input = ""
+                }
+            }, enabled = input.isNotBlank()) { Text("Добавить") }
+            if (sites.customDomains.isNotEmpty()) {
+                Text("Ваши домены", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+            }
+        }
+        items(sites.customDomains.sorted(), key = { "custom:$it" }) { domain ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(domain, Modifier.weight(1f))
+                TextButton(onClick = { update { it.copy(sites = it.sites.withoutDomain(domain)) } }) { Text("Удалить") }
+            }
+        }
+        item { Text("Базовые домены РФ и CDN", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp)) }
+        items(RussianSiteRoutes.domains, key = { "base:$it" }) { domain ->
+            val checked = sites.automatic && domain !in sites.disabledDomains
+            Row(
+                Modifier.fillMaxWidth().toggleable(checked, enabled = sites.automatic, role = Role.Checkbox) { enabled ->
+                    update { it.copy(sites = it.sites.withBaseDomain(domain, enabled)) }
+                },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(checked, onCheckedChange = null, enabled = sites.automatic)
+                Text(if (domain == "xn--p1ai") ".рф" else domain, Modifier.weight(1f))
             }
         }
     }

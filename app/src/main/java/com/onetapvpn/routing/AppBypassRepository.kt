@@ -11,7 +11,8 @@ import kotlinx.coroutines.flow.asStateFlow
 internal data class AppBypassSettings(
     val autoBypassRussianApps: Boolean = true,
     val manualDisallowedPackages: Set<String> = emptySet(),
-    val manualAllowedPackages: Set<String> = emptySet()
+    val manualAllowedPackages: Set<String> = emptySet(),
+    val sites: SiteBypassSettings = SiteBypassSettings()
 ) {
     fun isExcluded(packageName: String): Boolean =
         packageName !in manualAllowedPackages &&
@@ -36,7 +37,12 @@ internal class AppBypassRepository private constructor(private val context: Cont
     private val updates = MutableStateFlow(AppBypassSettings(
         preferences.getBoolean("autoBypassRussianApps", true),
         preferences.getStringSet("manualDisallowedPackages", emptySet()).orEmpty().toSet(),
-        preferences.getStringSet("manualAllowedPackages", emptySet()).orEmpty().toSet()
+        preferences.getStringSet("manualAllowedPackages", emptySet()).orEmpty().toSet(),
+        SiteBypassSettings(
+            preferences.getBoolean("autoBypassRussianSites", true),
+            preferences.getStringSet("customBypassDomains", emptySet()).orEmpty().toSet(),
+            preferences.getStringSet("disabledBaseDomains", emptySet()).orEmpty().toSet()
+        )
     ))
     val settings = updates.asStateFlow()
 
@@ -45,7 +51,10 @@ internal class AppBypassRepository private constructor(private val context: Cont
         val next = transform(updates.value)
         preferences.edit().putBoolean("autoBypassRussianApps", next.autoBypassRussianApps)
             .putStringSet("manualDisallowedPackages", next.manualDisallowedPackages)
-            .putStringSet("manualAllowedPackages", next.manualAllowedPackages).apply()
+            .putStringSet("manualAllowedPackages", next.manualAllowedPackages)
+            .putBoolean("autoBypassRussianSites", next.sites.automatic)
+            .putStringSet("customBypassDomains", next.sites.customDomains)
+            .putStringSet("disabledBaseDomains", next.sites.disabledDomains).apply()
         updates.value = next
     }
 

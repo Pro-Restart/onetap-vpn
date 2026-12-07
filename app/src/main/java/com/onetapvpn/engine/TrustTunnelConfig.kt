@@ -1,6 +1,9 @@
 package com.onetapvpn.engine
 
 import com.akuleshov7.ktoml.TomlInputConfig
+import com.akuleshov7.ktoml.TomlOutputConfig
+import com.akuleshov7.ktoml.writers.TomlWriter
+import com.akuleshov7.ktoml.tree.nodes.TomlFile
 import com.akuleshov7.ktoml.parsers.TomlParser
 import com.akuleshov7.ktoml.tree.nodes.TableType
 import com.akuleshov7.ktoml.tree.nodes.TomlArrayOfTablesElement
@@ -207,4 +210,22 @@ internal fun trustTunnelProbeEndpoints(decodedToml: String): List<java.net.InetS
             uri.rawFragment != null || uri.port !in 1..65535) return@mapNotNull null
         java.net.InetSocketAddress.createUnresolved(host, uri.port)
     }
+}
+
+
+internal fun addTrustTunnelRouteExclusions(toml: String, extraRoutes: List<String>): String {
+    if (extraRoutes.isEmpty()) return toml
+    val root = parseConfig(toml) as? TomlFile ?: return toml
+    val tun = root.child("listener").asTable()?.child("tun").asTable() ?: return toml
+    val routesNode = tun.child("excluded_routes") ?: return toml
+    val routes = routesNode.value() as? TomlArray ?: return toml
+    val existing = routes.parse()
+    val names = existing.mapNotNull { (it as? TomlValue).asString() }.toSet()
+    val additions = extraRoutes.filterNot(names::contains).distinct()
+    if (additions.isEmpty()) return toml
+
+    routes.content = existing + additions.map { TomlBasicString(""" "$it" """.trim(), routesNode.lineNo) }
+    val output = TomlOutputConfig()
+    val merged = runCatching { TomlWriter(output).writeToString(root) }.getOrNull() ?: return toml
+    return merged.takeIf { parseConfig(it)?.let(::inspectConfig)?.hasTun == true } ?: toml
 }

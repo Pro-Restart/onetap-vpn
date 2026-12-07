@@ -1,5 +1,7 @@
 package com.onetapvpn.parser
 
+import com.onetapvpn.routing.SiteBypassSettings
+
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import java.net.URI
@@ -56,7 +58,7 @@ internal object MihomoProfiles {
             .mapIndexed { index, proxy -> profile(proxy, firstIndex + index) }
     }.getOrDefault(emptyList())
 
-    fun config(payload: String): String? {
+    fun config(payload: String, sites: SiteBypassSettings = SiteBypassSettings()): String? {
         val proxy = runCatching { sanitize(readYaml(payload) as Map<*, *>) }.getOrNull() ?: return null
         val bootstrap = "https://1.1.1.1/dns-query#DIRECT"
         return dump(linkedMapOf(
@@ -81,12 +83,12 @@ internal object MihomoProfiles {
                 "fake-ip-filter" to emptyList<String>(),
                 "default-nameserver" to listOf(bootstrap),
                 "proxy-server-nameserver" to listOf(bootstrap),
-                "nameserver-policy" to mapOf("+.ru" to bootstrap, "+.xn--p1ai" to bootstrap),
+                "nameserver-policy" to sites.nameserverPolicy(bootstrap, "https://1.1.1.1/dns-query#PROXY"),
                 "nameserver" to listOf("https://1.1.1.1/dns-query#PROXY")
             ),
             "proxies" to listOf(proxy),
             "proxy-groups" to listOf(mapOf("name" to "PROXY", "type" to "select", "proxies" to listOf("onetap"))),
-            "rules" to listOf("DOMAIN-SUFFIX,ru,DIRECT", "DOMAIN-SUFFIX,xn--p1ai,DIRECT", "MATCH,PROXY")
+            "rules" to sites.mihomoRules
         ))
     }
 
