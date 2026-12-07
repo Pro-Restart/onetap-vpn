@@ -79,7 +79,10 @@ internal class SessionController(
         internal val stopResult = CompletableDeferred<StopResult>()
     }
 
-    private class Request(val owner: Owner, val label: String, val engine: Engine, val catalogId: java.util.UUID?) {
+    private class Request(val owner: Owner, val profile: ServerProfile) {
+        val label get() = profile.label
+        val engine get() = profile.engine
+        val catalogId get() = profile.catalogId
         var job: Job? = null
     }
 
@@ -125,15 +128,26 @@ internal class SessionController(
     fun isLatest(owner: Owner): Boolean = latestOwner.get() === owner
 
     fun connect(owner: Owner, profile: ServerProfile, expectedAttempt: Long? = null) = enqueue {
-        if (this.owner !== owner) return@enqueue
+        connectInQueue(owner, profile, expectedAttempt)
+    }
+
+    fun restartForAppBypass(owner: Owner) = enqueue {
+        val attempt = active ?: return@enqueue
+        if (pending != null || next != null || attempt.candidate.request.engine !in setOf(Engine.MIHOMO, Engine.FREETURN))
+            return@enqueue
+        connectInQueue(owner, attempt.candidate.request.profile, attempt.id)
+    }
+
+    private fun connectInQueue(owner: Owner, profile: ServerProfile, expectedAttempt: Long?) {
+        if (this.owner !== owner) return
         val attempt = active
-        if (expectedAttempt != null && (attempt?.id != expectedAttempt || attempt.stopping)) return@enqueue
+        if (expectedAttempt != null && (attempt?.id != expectedAttempt || attempt.stopping)) return
         if (attempt?.stopResult != null) {
             publish(owner, SessionState(SessionPhase.ERROR, failure = STOP_UNCONFIRMED))
-            return@enqueue
+            return
         }
         pending?.job?.cancel()
-        val request = Request(owner, profile.label, profile.engine, profile.catalogId)
+        val request = Request(owner, profile)
         pending = request
         request.job = scope.launch {
             try {

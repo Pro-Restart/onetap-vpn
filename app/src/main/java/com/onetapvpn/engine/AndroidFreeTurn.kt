@@ -113,6 +113,7 @@ private class TunSettings(val addresses: String, val routes: String, val dns: St
             prefixes(addresses, builder::addAddress)
             prefixes(routes, builder::addRoute)
             dns.split(',').filter(String::isNotEmpty).forEach(builder::addDnsServer)
+            host.applyAppBypass(builder)
             return builder.establish() ?: throw FreeTurnFailure(FreeTurnError.TUN)
         } catch (e: Exception) {
             if (VpnService.prepare(host) != null) throw FreeTurnFailure(FreeTurnError.PERMISSION)

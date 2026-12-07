@@ -13,10 +13,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal object MihomoEngine {
-    private val service = AtomicReference<VpnService?>()
+    private val service = AtomicReference<AppVpnService?>()
 
-    fun attach(vpn: VpnService) { service.set(vpn) }
-    fun detach(vpn: VpnService) { service.compareAndSet(vpn, null) }
+    fun attach(vpn: AppVpnService) { service.set(vpn) }
+    fun detach(vpn: AppVpnService) { service.compareAndSet(vpn, null) }
 
     suspend fun prepare(profile: ServerProfile): PreparedVpnSession = withContext(Dispatchers.IO) {
         val vpn = service.get() ?: throw SessionFailure("Служба VPN недоступна.")
@@ -30,7 +30,7 @@ internal object MihomoEngine {
 }
 
 private class MihomoSession(
-    private val vpn: VpnService,
+    private val vpn: AppVpnService,
     private val config: String,
     private val isAttached: () -> Boolean
 ) : PreparedVpnSession {
@@ -50,6 +50,7 @@ private class MihomoSession(
                         .addAddress(MihomoProfiles.TUN_ADDRESS, 30)
                         .addRoute("0.0.0.0", 0)
                         .addDnsServer(MihomoProfiles.TUN_DNS)
+                        .also(vpn::applyAppBypass)
                         .establish() ?: throw SessionFailure("Android не создал VPN-интерфейс.")
                     tun = fd
                     // Go duplicates the borrowed FD. Android keeps this PFD until native stop.

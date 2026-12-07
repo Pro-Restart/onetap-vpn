@@ -1,6 +1,7 @@
 package com.onetapvpn.engine
 
 import android.app.Notification
+import com.onetapvpn.routing.AppBypassRepository
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -35,6 +36,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 
 class AppVpnService : VpnService() {
 
@@ -111,6 +115,10 @@ class AppVpnService : VpnService() {
 
     }
 
+    internal fun applyAppBypass(builder: Builder) {
+        AppBypassRepository.get(this).applyTo(builder)
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var binding: VpnServiceBinding
     private var baseline: Pair<Long, TrafficSample>? = null
@@ -152,6 +160,18 @@ class AppVpnService : VpnService() {
                 if (startId == 0) stopSelf() else stopSelfResult(startId)
             }
         })
+        val bypass = AppBypassRepository.get(this)
+        var previous = bypass.settings.value
+        scope.launch {
+            bypass.settings.collectLatest { current ->
+                if (previous == current) return@collectLatest
+                delay(250)
+                val eligible = withContext(Dispatchers.IO) { bypass.packages().map { it.packageName } }
+                val changed = previous.excludedPackages(eligible) != current.excludedPackages(eligible)
+                previous = current
+                if (changed) binding.restartForAppBypass()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

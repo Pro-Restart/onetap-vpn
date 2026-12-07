@@ -153,6 +153,28 @@ class SessionControllerTest {
     }
 
     @Test
+    fun bypassUpdateReusesActiveProfileAfterStopEvenWhenNoCatalogIsAvailable() = runTest {
+        val history = mutableListOf<String>()
+        val first = FakeSession(onStart = { history += "start" },
+            onStop = { history += "stop"; StopResult.RELEASED })
+        val replacement = FakeSession(onStart = { history += "restart" })
+        val original = profile("active").copy(engine = Engine.MIHOMO)
+        val prepared = mutableListOf<ServerProfile>()
+        val controller = SessionController(backgroundScope, prepare = {
+            prepared += it
+            if (prepared.size == 1) first else replacement
+        })
+        val owner = controller.attach()
+        controller.connect(owner, original)
+        runCurrent()
+        controller.restartForAppBypass(owner)
+        runCurrent()
+        assertEquals(listOf(original, original), prepared)
+        assertEquals(listOf("start", "stop", "restart"), history)
+        assertEquals(SessionPhase.CONNECTED, owner.state.value.phase)
+    }
+
+    @Test
     fun profileSwitchWaitsForReleaseAndRejectsAnOldNotificationAction() = runTest {
         val released = CompletableDeferred<StopResult>()
         val first = FakeSession(onStop = { released.await() })

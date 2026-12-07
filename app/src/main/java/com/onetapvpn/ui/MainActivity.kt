@@ -1,6 +1,7 @@
 package com.onetapvpn.ui
 
 import android.Manifest
+import com.onetapvpn.routing.AppBypassRepository
 import com.onetapvpn.engine.SessionPhase
 import com.onetapvpn.profiles.shouldSwitchProfile
 import kotlinx.coroutines.async
@@ -116,6 +117,16 @@ class MainActivity : ComponentActivity() {
                     if (!session.value.canDisconnect) requestConnect()
                 }
             }
+            val bypass = remember { AppBypassRepository.get(applicationContext) }
+            val bypassSettings by bypass.settings.collectAsState()
+            var showBypass by remember { mutableStateOf(false) }
+            val installed by produceState(emptyList<BypassApp>(), bypass, showBypass) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    value = withContext(Dispatchers.IO) { loadBypassApps(applicationContext, bypass) }
+                }
+            }
+            val bypassCount = if (current.canDisconnect && current.engine == Engine.TRUSTTUNNEL) 0
+                else installed.count { bypassSettings.isExcluded(it.packageName) }
             val entries = screen.profiles
             val snapshot = current
             var refresh by remember(entries, snapshot) { mutableIntStateOf(0) }
@@ -199,6 +210,8 @@ class MainActivity : ComponentActivity() {
                         latencies = latencies,
                         measuring = measuring,
                         onRefreshLatency = { refresh++ },
+                        bypassCount = bypassCount,
+                        onOpenBypass = { showBypass = true },
                         onPickFile = { filePicker.launch("*/*") },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = { id ->
@@ -223,6 +236,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onOpenVk = { vkAuth = true }
                     )
+                    if (showBypass) {
+                        AppBypassSheet(installed, bypassSettings, bypass::update, onDismiss = { showBypass = false })
+                    }
                     confirmFileHttp?.let { uri ->
                         AlertDialog(
                             onDismissRequest = { confirmFileHttp = null },
@@ -332,6 +348,8 @@ private fun MainScreen(
     storageMessage: String?,
     loadingCatalog: Boolean,
     canChangeCatalog: Boolean,
+    bypassCount: Int,
+    onOpenBypass: () -> Unit,
     onPickFile: () -> Unit,
     onCancelSubscription: (() -> Unit)?,
     onSelectProfile: (UUID) -> Unit,
@@ -358,11 +376,15 @@ private fun MainScreen(
         containerColor = colors.background,
         topBar = {
             TopAppBar(
-                title = { Text("OneTap VPN", style = MaterialTheme.typography.titleLarge) },
+                title = { Text("OneTap VPN", style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 actions = {
                     TextButton(onClick = onPickFile, enabled = canChangeCatalog) { Text("Загрузить файл") }
-                    TextButton(onClick = onOpenVk) { Text("VK") }
+                    TextButton(onClick = onOpenBypass, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        BadgedBox(badge = { Badge { Text(bypassCount.toString()) } }) { Text("Обход РФ") }
+                    }
+                    TextButton(onClick = onOpenVk, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("VK") }
                 }
             )
         }
