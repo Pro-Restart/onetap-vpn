@@ -89,3 +89,9 @@ app/src/main/java/com/onetapvpn/
 ├── dispatcher/EngineDispatcher.kt
 └── ui/MainActivity.kt           — добавлен обязательный VpnService.prepare()
 ```
+
+### Подписанный выпуск
+
+`./gradlew assembleRelease` собирает `app/build/outputs/apk/release/app-release.apk`. Без внешнего ключа локальная сборка создаёт и переиспользует отдельный ключ в Gradle User Home. Для подписи постоянным ключом доступны `keystore.properties` (storeFile, storePassword, keyAlias, keyPassword) или переменные `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Обновление установленного APK требует той же подписи.
+
+Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z или вручную для существующего тега. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет подпись и упаковку APK, затем публикует файл в Releases.

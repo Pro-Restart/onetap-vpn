@@ -3,7 +3,7 @@ package com.onetapvpn.routing
 internal object RussianSiteRoutes {
     // Packaged with the app so startup requires neither GeoIP nor GeoSite downloads.
     val domains = listOf(
-        "ru", "xn--p1ai", "ozon.ru", "ozone.ru", "ozoncdn.ru", "wb.ru", "wbstatic.net",
+        "ru", "xn--p1ai", "ozonusercontent.com", "ozon.ru", "ozone.ru", "ozoncdn.ru", "wb.ru", "wbstatic.net", "wbbasket.ru",
         "yandex.ru", "ya.ru", "yandex.com", "yandex.net", "yastatic.net", "vk.com", "vk.ru", "vkusercdn.net",
         "userapi.com", "vk-cdn.net", "mail.ru", "imgsmail.ru", "mycdn.me",
         "sberbank.ru", "tbank.ru", "tinkoff.ru", "gosuslugi.ru", "avito.ru",
@@ -25,7 +25,11 @@ internal object RussianSiteRoutes {
 internal data class SiteBypassSettings(
     val automatic: Boolean = true,
     val customDomains: Set<String> = emptySet(),
-    val disabledDomains: Set<String> = emptySet()
+    val disabledDomains: Set<String> = emptySet(),
+    val domainTargets: Map<String, RouteTarget> = emptyMap(),
+    val categoryTargets: Map<String, RouteTarget> = emptyMap(),
+    val disabledCategories: Set<String> = emptySet(),
+    val routing: RoutingOptions = RoutingOptions()
 ) {
     fun withDomain(input: String): SiteBypassSettings? {
         val domain = normalizeBypassDomain(input) ?: return null
@@ -37,8 +41,32 @@ internal data class SiteBypassSettings(
     fun withBaseDomain(domain: String, enabled: Boolean): SiteBypassSettings =
         copy(disabledDomains = if (enabled) disabledDomains - domain else disabledDomains + domain)
 
+    fun setDomain(input: String, target: RouteTarget): SiteBypassSettings? {
+        val domain = normalizeBypassDomain(input) ?: input.takeIf { it in RussianSiteRoutes.domains } ?: return null
+        return if (target == RouteTarget.DIRECT) {
+            copy(customDomains = customDomains + domain, domainTargets = domainTargets - domain)
+        } else {
+            copy(customDomains = customDomains - domain, domainTargets = domainTargets + (domain to target))
+        }
+    }
+
+    fun removeDomain(domain: String): SiteBypassSettings = copy(
+        customDomains = customDomains - domain,
+        domainTargets = domainTargets - domain,
+        disabledDomains = if (domain in RussianSiteRoutes.domains) disabledDomains + domain else disabledDomains
+    )
+
+    fun categoryTarget(category: String): RouteTarget = categoryTargets[category] ?: when (category) {
+        in RoscomRuleSets.block -> RouteTarget.BLOCK
+        in RoscomRuleSets.direct -> RouteTarget.DIRECT
+        else -> RouteTarget.PROXY
+    }
+
+    fun setCategory(category: String, target: RouteTarget) =
+        copy(categoryTargets = categoryTargets + (category to target), disabledCategories = disabledCategories - category)
+
     val directDomains: Set<String>
-        get() = customDomains + if (automatic) RussianSiteRoutes.domains.toSet() - disabledDomains else emptySet()
+        get() = customDomains + (if (automatic) RussianSiteRoutes.domains.toSet() - disabledDomains else emptySet()) - domainTargets.keys
 
     val trustTunnelPrefixes: List<String>
         get() = if (automatic) RussianSiteRoutes.prefixes else emptyList()
@@ -47,9 +75,9 @@ internal data class SiteBypassSettings(
         get() {
             val direct = directDomains
             // A disabled specific suffix must also override a wider direct suffix such as .ru.
-            val overrides = if (automatic) disabledDomains - customDomains else emptySet()
+            val overrides = (if (automatic) disabledDomains - customDomains else emptySet()) + domainTargets.keys
             val domainRules = (direct + overrides).sortedWith(compareByDescending<String> { it.count { c -> c == '.' } }.thenBy { it })
-                .map { "DOMAIN-SUFFIX,$it,${if (it in direct) "DIRECT" else "PROXY"}" }
+                .map { "DOMAIN-SUFFIX,$it,${domainTargets[it]?.mihomo ?: if (it in direct) "DIRECT" else "PROXY"}" }
             val ipRules = trustTunnelPrefixes.filterNot { ':' in it }
                 .map { "IP-CIDR,$it,DIRECT,no-resolve" }
             return domainRules + ipRules + "MATCH,PROXY"
@@ -59,6 +87,7 @@ internal data class SiteBypassSettings(
         buildMap {
             directDomains.forEach { put("+.$it", direct) }
             if (automatic) (disabledDomains - customDomains).forEach { put("+.$it", proxy) }
+            domainTargets.keys.forEach { put("+.$it", proxy) }
         }
 }
 

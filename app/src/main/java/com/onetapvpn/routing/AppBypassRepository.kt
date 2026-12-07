@@ -41,10 +41,31 @@ internal class AppBypassRepository private constructor(private val context: Cont
         SiteBypassSettings(
             preferences.getBoolean("autoBypassRussianSites", true),
             preferences.getStringSet("customBypassDomains", emptySet()).orEmpty().toSet(),
-            preferences.getStringSet("disabledBaseDomains", emptySet()).orEmpty().toSet()
+            preferences.getStringSet("disabledBaseDomains", emptySet()).orEmpty().toSet(),
+            readTargets("domainTargets"), readTargets("categoryTargets"),
+            preferences.getStringSet("disabledCategories", emptySet()).orEmpty().toSet(),
+            RoutingOptions(
+                fakeDns = preferences.getBoolean("fakeDns", true),
+                strategy = enumValue("domainStrategy", DomainStrategy.AsIs),
+                remoteType = enumValue("remoteDnsType", DnsType.DoH),
+                remoteDns = preferences.getString("remoteDns", null) ?: RoutingOptions().remoteDns,
+                localType = enumValue("localDnsType", DnsType.DoH),
+                localDns = preferences.getString("localDns", null) ?: RoutingOptions().localDns,
+                geoSite = preferences.getString("geoSiteSource", null) ?: RuleSource.GEOSITE.defaultUrl,
+                geoIp = preferences.getString("geoIpSource", null) ?: RuleSource.GEOIP.defaultUrl
+            )
         )
     ))
     val settings = updates.asStateFlow()
+
+    private inline fun <reified T : Enum<T>> enumValue(key: String, default: T): T =
+        enumValues<T>().firstOrNull { it.name == preferences.getString(key, null) } ?: default
+
+    private fun readTargets(key: String): Map<String, RouteTarget> =
+        preferences.getStringSet(key, emptySet()).orEmpty().mapNotNull { item ->
+            val route = RouteTarget.entries.find { it.name == item.substringAfter('=') }
+            route?.let { item.substringBefore('=') to it }
+        }.toMap()
 
     @Synchronized
     fun update(transform: (AppBypassSettings) -> AppBypassSettings) {
@@ -54,7 +75,18 @@ internal class AppBypassRepository private constructor(private val context: Cont
             .putStringSet("manualAllowedPackages", next.manualAllowedPackages)
             .putBoolean("autoBypassRussianSites", next.sites.automatic)
             .putStringSet("customBypassDomains", next.sites.customDomains)
-            .putStringSet("disabledBaseDomains", next.sites.disabledDomains).apply()
+            .putStringSet("disabledBaseDomains", next.sites.disabledDomains)
+            .putStringSet("disabledCategories", next.sites.disabledCategories)
+            .putStringSet("domainTargets", next.sites.domainTargets.map { "${it.key}=${it.value.name}" }.toSet())
+            .putStringSet("categoryTargets", next.sites.categoryTargets.map { "${it.key}=${it.value.name}" }.toSet())
+            .putBoolean("fakeDns", next.sites.routing.fakeDns)
+            .putString("domainStrategy", next.sites.routing.strategy.name)
+            .putString("remoteDnsType", next.sites.routing.remoteType.name)
+            .putString("remoteDns", next.sites.routing.remoteDns)
+            .putString("localDnsType", next.sites.routing.localType.name)
+            .putString("localDns", next.sites.routing.localDns)
+            .putString("geoSiteSource", next.sites.routing.geoSite)
+            .putString("geoIpSource", next.sites.routing.geoIp).apply()
         updates.value = next
     }
 

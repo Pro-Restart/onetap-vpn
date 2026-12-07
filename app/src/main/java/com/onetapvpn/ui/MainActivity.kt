@@ -2,6 +2,7 @@ package com.onetapvpn.ui
 
 import android.Manifest
 import com.onetapvpn.routing.AppBypassRepository
+import com.onetapvpn.routing.RoscomRuleCache
 import com.onetapvpn.engine.SessionPhase
 import com.onetapvpn.profiles.shouldSwitchProfile
 import kotlinx.coroutines.async
@@ -105,6 +106,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         connectFromTile = savedInstanceState == null && consumeTileRequest(intent)
         AppUpdateJob.schedule(applicationContext)
+        RoscomRuleCache.refresh(applicationContext, AppBypassRepository.get(this).settings.value.sites.routing)
         setContent {
             val current by produceState(session.value, session) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {

@@ -2,6 +2,7 @@ package com.onetapvpn.engine
 
 import android.app.Notification
 import com.onetapvpn.routing.AppBypassRepository
+import com.onetapvpn.routing.RoscomRuleCache
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -160,6 +161,16 @@ class AppVpnService : VpnService() {
                 if (startId == 0) stopSelf() else stopSelfResult(startId)
             }
         })
+        var cacheStamp = RoscomRuleCache.status.value.mapValues { it.value.updatedAt }
+        scope.launch {
+            RoscomRuleCache.status.collect { state ->
+                if (state.values.any { it.refreshing }) return@collect
+                val next = state.mapValues { it.value.updatedAt }
+                val refreshed = next.any { (key, time) -> time > (cacheStamp[key] ?: 0L) }
+                cacheStamp = next
+                if (refreshed) binding.restartForAppBypass(apps = false, sites = true, prefixes = false)
+            }
+        }
         val bypass = AppBypassRepository.get(this)
         var previous = bypass.settings.value
         scope.launch {
@@ -168,7 +179,7 @@ class AppVpnService : VpnService() {
                 delay(250)
                 val eligible = withContext(Dispatchers.IO) { bypass.packages().map { it.packageName } }
                 val changed = previous.excludedPackages(eligible) != current.excludedPackages(eligible)
-                val sitesChanged = previous.sites.mihomoRules != current.sites.mihomoRules
+                val sitesChanged = previous.sites != current.sites
                 val prefixesChanged = previous.sites.trustTunnelPrefixes != current.sites.trustTunnelPrefixes
                 previous = current
                 if (changed || sitesChanged || prefixesChanged) {

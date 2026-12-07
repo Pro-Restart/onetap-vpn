@@ -1,0 +1,92 @@
+name: Build signed OneTap VPN release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      GOTOOLCHAIN: local
+      GOFLAGS: '-p=2'
+    steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: mihomo-bridge/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Build bundled Mihomo bridge
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;$ANDROID_NDK_VERSION"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
+      - name: Restore signing key, test and assemble
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          GPR_USER: ${{ secrets.GPR_USER }}
+          GPR_KEY: ${{ secrets.GPR_KEY }}
+        run: |
+          : "${RELEASE_KEYSTORE_BASE64:?Missing release keystore secret}"
+          : "${RELEASE_STORE_PASSWORD:?Missing release password secret}"
+          : "${RELEASE_KEY_ALIAS:?Missing release alias secret}"
+          : "${RELEASE_KEY_PASSWORD:?Missing release key password secret}"
+          umask 077
+          export RELEASE_STORE_FILE="$RUNNER_TEMP/onetap-release-signing"
+          trap 'rm -f -- "$RELEASE_STORE_FILE"' EXIT
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RELEASE_STORE_FILE"
+          unset RELEASE_KEYSTORE_BASE64
+          version="${RELEASE_TAG#v}"
+          IFS=. read -r major minor patch <<< "$version"
+          (( major <= 2099 && minor <= 999 && patch <= 999 ))
+          code=$((major * 1000000 + minor * 1000 + patch))
+          bash ./gradlew testDebugUnitTest assembleRelease "-PonetapReleaseVersion=$version" "-PonetapReleaseVersionCode=$code"
+      - name: Verify signature and packaging
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          cp "$apk" "OneTapVPN-$RELEASE_TAG.apk"
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk="OneTapVPN-$RELEASE_TAG.apk"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$apk" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$apk" --verify-tag --generate-notes
+          fi

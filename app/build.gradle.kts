@@ -1,4 +1,9 @@
 import java.net.URI
+import java.io.RandomAccessFile
+import java.io.OutputStream
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.Properties
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -31,6 +36,59 @@ val hasIsolatedLibbox = libboxArchive.isFile && ZipFile(libboxArchive).use { arc
     }
 }
 
+val signingOverrides = Properties().apply {
+    val propertiesFile = rootProject.file("keystore.properties")
+    if (propertiesFile.isFile) propertiesFile.inputStream().use(::load)
+}
+fun releaseSecret(env: String, property: String): String? =
+    providers.environmentVariable(env).orNull?.takeIf(String::isNotBlank)
+        ?: signingOverrides.getProperty(property)?.takeIf(String::isNotBlank)
+
+val customReleasePath = releaseSecret("RELEASE_STORE_FILE", "storeFile")
+val localSigningDir = File(gradle.gradleUserHomeDir, "onetap-release")
+val releaseStore = customReleasePath?.let(rootProject::file) ?: File(localSigningDir, "onetap-local.p12")
+val localPasswordFile = File(localSigningDir, "onetap-local.password")
+val buildRelease = gradle.startParameter.taskNames.any {
+    val task = it.substringAfterLast(':')
+    task.contains("release", ignoreCase = true) || task in setOf("assemble", "build", "bundle")
+}
+if (buildRelease && customReleasePath == null) {
+    check(!providers.environmentVariable("CI").isPresent) { "CI release requires explicit signing credentials." }
+    localSigningDir.mkdirs()
+    RandomAccessFile(File(localSigningDir, "signing.lock"), "rw").use { lock ->
+        lock.channel.lock().use {
+            if (!releaseStore.isFile) {
+                val password = if (localPasswordFile.isFile) localPasswordFile.readText().trim() else {
+                    val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                    Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).also(localPasswordFile::writeText)
+                }
+                check(password.isNotBlank()) { "Local signing password is empty." }
+                val envName = "ONETAP_LOCAL_KEY_PASSWORD"
+                val pending = File(localSigningDir, "onetap-local.pending.p12")
+                if (pending.isFile) check(pending.delete())
+                val process = ProcessBuilder(
+                    File(System.getProperty("java.home"), "bin/keytool").absolutePath,
+                    "-genkeypair", "-noprompt", "-storetype", "PKCS12", "-keystore", pending.path,
+                    "-storepass:env", envName, "-keypass:env", envName, "-alias", "onetap-release",
+                    "-keyalg", "RSA", "-keysize", "3072", "-validity", "10000", "-dname", "CN=OneTap VPN Local Release"
+                ).redirectErrorStream(true).apply { environment()[envName] = password }.start()
+                process.inputStream.use { it.copyTo(OutputStream.nullOutputStream()) }
+                check(process.waitFor() == 0 && pending.renameTo(releaseStore)) { "Could not generate local release signing key." }
+            }
+        }
+    }
+}
+val localReleasePassword = if (customReleasePath == null && localPasswordFile.isFile)
+    localPasswordFile.readText().trim() else null
+val releaseStorePassword = releaseSecret("RELEASE_STORE_PASSWORD", "storePassword") ?: localReleasePassword
+val releaseKeyAlias = releaseSecret("RELEASE_KEY_ALIAS", "keyAlias") ?: if (customReleasePath == null) "onetap-release" else null
+val releaseKeyPassword = releaseSecret("RELEASE_KEY_PASSWORD", "keyPassword") ?: localReleasePassword
+if (buildRelease) {
+    check(releaseStore.isFile && releaseStorePassword != null && releaseKeyAlias != null && releaseKeyPassword != null) {
+        "Release signing requires a keystore, store password, alias and key password."
+    }
+}
+
 android {
     namespace = "com.onetapvpn"
     sourceSets.getByName("main").java.srcDir(if (hasMihomo) "src/mihomo/java" else "src/withoutMihomo/java")
@@ -41,13 +99,28 @@ android {
         applicationId = "com.onetapvpn"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("1000000").get().toInt()
+        versionName = providers.gradleProperty("onetapReleaseVersion").orElse("1.0.0").get()
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = releaseStore
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging = false }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 
@@ -127,7 +200,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
 
-    implementation("com.wireguard.android:tunnel:1.0.20230706")
+    implementation("com.wireguard.android:tunnel:1.0.20260102")
 
     implementation("com.adguard.trusttunnel:trusttunnel-client-android:1.3.0")
     implementation("com.akuleshov7:ktoml-core:0.7.0")

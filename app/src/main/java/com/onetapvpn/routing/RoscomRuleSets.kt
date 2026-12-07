@@ -11,16 +11,14 @@ internal object RoscomRuleSets {
     val proxy = listOf("google-play", "youtube", "telegram", "github", "twitch-ads")
     val categories = block + direct + proxy
 
-    fun url(category: String): String {
+    fun url(category: String, options: RoutingOptions = RoutingOptions()): String {
         require(category in categories)
-        val repository = if (category == "direct-ips") "geoip" else "geosite"
-        val file = when (category) {
-            "direct-ips" -> "direct"
-            "epic-games" -> "epicgames"
-            else -> category
-        }
-        return "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-$repository@master/release/mihomo/$file.mrs"
+        if (category == "direct-ips") return options.geoIp
+        val file = if (category == "epic-games") "epicgames" else category
+        return options.geoSite + "$file.mrs"
     }
+
+    fun source(category: String) = if (category == "direct-ips") RuleSource.GEOIP else RuleSource.GEOSITE
 
     fun providers(cached: Map<String, File>): Map<String, Map<String, Any>> = categories
         .filter(cached::containsKey)
@@ -31,21 +29,36 @@ internal object RoscomRuleSets {
         }
 
     fun rules(sites: SiteBypassSettings, available: Set<String>): List<String> = buildList {
-        fun addCategory(category: String, action: String) {
-            if (category in available) add("RULE-SET,$category,$action")
-        }
-        block.forEach { addCategory(it, "REJECT") }
+        val categories = categories.filter { it in available && it !in sites.disabledCategories }
+            .filter { sites.automatic || it !in direct || it in sites.categoryTargets }
         val fallback = sites.mihomoRules.dropLast(1)
-        addAll(fallback.filter { it.startsWith("DOMAIN-") })
-        if (sites.automatic) {
-            for (category in direct) {
-                // Twitch advertising is a narrower exception to the general Twitch route.
-                if (category == "twitch") addCategory("twitch-ads", "PROXY")
-                addCategory(category, "DIRECT")
-            }
+        fun addCategory(category: String) {
+            val suffix = if (category == "direct-ips" && sites.routing.strategy == DomainStrategy.AsIs) ",no-resolve" else ""
+            add("RULE-SET,$category,${sites.categoryTarget(category).mihomo}$suffix")
         }
-        addAll(fallback.filter { it.startsWith("IP-") })
-        proxy.filterNot { sites.automatic && it == "twitch-ads" }.forEach { addCategory(it, "PROXY") }
+        val ipRules = fallback.filter { it.startsWith("IP-") }.map {
+            if (sites.routing.strategy == DomainStrategy.AsIs) it else it.removeSuffix(",no-resolve")
+        }
+        val ipCategory = categories.firstOrNull { it == "direct-ips" && sites.categoryTarget(it) == RouteTarget.DIRECT }
+        categories.filter { sites.categoryTarget(it) == RouteTarget.BLOCK }.forEach(::addCategory)
+        if (sites.routing.strategy == DomainStrategy.IPOnDemand) {
+            ipCategory?.let(::addCategory)
+            addAll(ipRules)
+        }
+        addAll(fallback.filter { it.startsWith("DOMAIN-") })
+        val directCategories = categories.filter { sites.categoryTarget(it) == RouteTarget.DIRECT && it != ipCategory }
+        val twitchException = "twitch" in directCategories && "twitch-ads" in categories &&
+            sites.categoryTarget("twitch-ads") == RouteTarget.PROXY
+        for (category in directCategories) {
+            if (category == "twitch" && twitchException) addCategory("twitch-ads")
+            addCategory(category)
+        }
+        if (sites.routing.strategy != DomainStrategy.IPOnDemand) {
+            ipCategory?.let(::addCategory)
+            addAll(ipRules)
+        }
+        categories.filter { sites.categoryTarget(it) == RouteTarget.PROXY && !(it == "twitch-ads" && twitchException) }
+            .forEach(::addCategory)
         add("MATCH,PROXY")
     }
 }

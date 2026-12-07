@@ -20,8 +20,7 @@ import androidx.core.graphics.drawable.toBitmap
 import com.onetapvpn.routing.AppBypassRepository
 import com.onetapvpn.routing.AppBypassSettings
 import com.onetapvpn.routing.RussianAppDetector
-import com.onetapvpn.routing.RussianSiteRoutes
-import com.onetapvpn.routing.normalizeBypassDomain
+import com.onetapvpn.routing.RouteTarget
 import java.text.Collator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -55,16 +54,18 @@ internal fun AppBypassSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.surface) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.9f)) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Text("Обход РФ", style = MaterialTheme.typography.titleLarge)
+                Text("Правила маршрутизации", style = MaterialTheme.typography.titleLarge)
                 Text("Выбранные приложения и российские сайты открываются напрямую без VPN, если подключение поддерживает такой обход.",
                     style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             }
-            TabRow(selectedTabIndex = tab) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Приложения") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Сайты") })
+            val routeTabs = listOf("Приложения", "Напрямую", "Через VPN", "Блок")
+            ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
+                routeTabs.forEachIndexed { index, title ->
+                    Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
+                }
             }
-            if (tab == 1) {
-                SiteBypassList(settings, update)
+            if (tab > 0) {
+                RouteRulesList(RouteTarget.entries[tab - 1], settings.sites, update)
             } else {
                 LazyColumn(
                     Modifier.fillMaxWidth(),
@@ -112,71 +113,6 @@ internal fun AppBypassSheet(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SiteBypassList(
-    settings: AppBypassSettings,
-    update: ((AppBypassSettings) -> AppBypassSettings) -> Unit
-) {
-    var input by remember { mutableStateOf("") }
-    var invalid by remember { mutableStateOf(false) }
-    val sites = settings.sites
-    LazyColumn(
-        Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth().toggleable(sites.automatic, role = Role.Switch) { checked ->
-                    update { it.copy(sites = it.sites.copy(automatic = checked)) }
-                }.padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Автоматически пускать сайты РФ и их CDN напрямую", Modifier.weight(1f))
-                Switch(sites.automatic, onCheckedChange = null)
-            }
-            Text("Правила по доменам доступны для подключений с поддержкой маршрутизации сайтов. Для подключений с IP-маршрутами автоподбор использует встроенный список подсетей.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(
-                value = input, onValueChange = { input = it; invalid = false },
-                modifier = Modifier.fillMaxWidth(), singleLine = true, isError = invalid,
-                label = { Text("Ваш домен или URL") },
-                supportingText = { if (invalid) Text("Введите домен, например example.com") }
-            )
-            Button(onClick = {
-                val domain = normalizeBypassDomain(input)
-                if (domain == null) invalid = true
-                else {
-                    update { it.copy(sites = it.sites.withDomain(domain) ?: it.sites) }
-                    input = ""
-                }
-            }, enabled = input.isNotBlank()) { Text("Добавить") }
-            if (sites.customDomains.isNotEmpty()) {
-                Text("Ваши домены", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
-            }
-        }
-        items(sites.customDomains.sorted(), key = { "custom:$it" }) { domain ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(domain, Modifier.weight(1f))
-                TextButton(onClick = { update { it.copy(sites = it.sites.withoutDomain(domain)) } }) { Text("Удалить") }
-            }
-        }
-        item { Text("Базовые домены РФ и CDN", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp)) }
-        items(RussianSiteRoutes.domains, key = { "base:$it" }) { domain ->
-            val checked = sites.automatic && domain !in sites.disabledDomains
-            Row(
-                Modifier.fillMaxWidth().toggleable(checked, enabled = sites.automatic, role = Role.Checkbox) { enabled ->
-                    update { it.copy(sites = it.sites.withBaseDomain(domain, enabled)) }
-                },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(checked, onCheckedChange = null, enabled = sites.automatic)
-                Text(if (domain == "xn--p1ai") ".рф" else domain, Modifier.weight(1f))
             }
         }
     }

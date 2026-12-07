@@ -27,7 +27,7 @@ class MihomoProfilesTest {
         assertEquals("RULE-SET,category-ads,REJECT", rules.first())
         assertTrue(rules.indexOf("DOMAIN-SUFFIX,example.org,DIRECT") < rules.indexOf("RULE-SET,category-ru,DIRECT"))
         assertTrue(rules.indexOf("RULE-SET,twitch-ads,PROXY") < rules.indexOf("RULE-SET,twitch,DIRECT"))
-        assertTrue(rules.indexOf("RULE-SET,direct-ips,DIRECT") < rules.indexOf("RULE-SET,github,PROXY"))
+        assertTrue(rules.indexOf("RULE-SET,direct-ips,DIRECT,no-resolve") < rules.indexOf("RULE-SET,github,PROXY"))
         assertEquals("MATCH,PROXY", rules.last())
         val fallback = Load(LoadSettings.builder().build())
             .loadFromString(requireNotNull(MihomoProfiles.config(raw, sites))) as Map<*, *>

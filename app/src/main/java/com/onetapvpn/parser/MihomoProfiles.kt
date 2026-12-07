@@ -63,8 +63,8 @@ internal object MihomoProfiles {
     fun config(payload: String, sites: SiteBypassSettings = SiteBypassSettings(),
         cachedRules: Map<String, File> = emptyMap()): String? {
         val proxy = runCatching { sanitize(readYaml(payload) as Map<*, *>) }.getOrNull() ?: return null
-        val bootstrap = "https://77.88.8.8/dns-query#DIRECT"
-        val remote = "https://8.8.8.8/dns-query#PROXY"
+        val bootstrap = sites.routing.localDns + "#DIRECT"
+        val remote = sites.routing.remoteDns + "#PROXY"
         val providers = RoscomRuleSets.providers(cachedRules)
         return dump(linkedMapOf(
             "mode" to "rule",
@@ -82,11 +82,11 @@ internal object MihomoProfiles {
                 "enable" to true,
                 "ipv6" to false,
                 "use-system-hosts" to false,
-                "enhanced-mode" to "fake-ip",
+                "enhanced-mode" to (if (sites.routing.fakeDns) "fake-ip" else "redir-host"),
                 "fake-ip-range" to "$TUN_ADDRESS/16",
                 "fake-ip-range6" to "",
                 "fake-ip-filter" to emptyList<String>(),
-                "default-nameserver" to listOf(bootstrap),
+                "default-nameserver" to listOf("https://77.88.8.8/dns-query#DIRECT"),
                 "proxy-server-nameserver" to listOf(bootstrap),
                 "direct-nameserver" to listOf(bootstrap),
                 "nameserver-policy" to sites.nameserverPolicy(bootstrap, remote),
