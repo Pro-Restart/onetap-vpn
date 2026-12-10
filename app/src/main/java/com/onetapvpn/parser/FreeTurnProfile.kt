@@ -167,6 +167,10 @@ internal object FreeTurnLinkParser {
         val config = buildJsonObject {
             put("provider", mode.provider)
             put("peer", peer)
+            putJsonObject("proxy") {
+                put("mode", "udp")
+                put("listen", FreeTurnLocalTransport.listenAddress)
+            }
             clientId?.let { put("clientId", it) }
             putJsonObject("turn") {
                 streams?.let { put("n", it) }

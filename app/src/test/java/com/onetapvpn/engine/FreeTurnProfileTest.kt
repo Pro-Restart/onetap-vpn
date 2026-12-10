@@ -25,6 +25,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FreeTurnProfileTest {
+    @Test fun directAndRelayEmitTheSameRestrictedLocalTransport() {
+        for ((provider, call) in listOf("direct" to null, "vk" to "test_code")) {
+            val config = parse(link("provider" to provider, "vk" to call)).coreConfig
+            assertTrue(com.onetapvpn.parser.FreeTurnLocalTransport.isSafeTunnel(config, provider == "vk"))
+            assertFalse(com.onetapvpn.parser.FreeTurnLocalTransport.isSafeTunnel(config, provider != "vk"))
+        }
+    }
+
     @Test fun catalogVariantsRetainTheNameAndPersistTheirOwnConnectionModes() {
         val profile = requireNotNull(LinkParser.detect(link("provider" to "vk", "vk" to "synthetic_call", "name" to "Original") + "#Nord%20Test"))
         val catalog = com.onetapvpn.profiles.ProfileCatalog.imported(listOf(profile))

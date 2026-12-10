@@ -8,16 +8,20 @@ import android.os.Process
 import android.os.SystemClock
 import com.freeturn.core.mobile.EventSink
 import com.freeturn.core.mobile.Mobile
+import com.onetapvpn.parser.FreeTurnLocalTransport
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Runs only in the private :freeturn process. Process death is the release boundary. */
 class FreeTurnWorkerService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val nativeLock = Mutex()
     private val started = AtomicBoolean()
     private val stopping = AtomicBoolean()
 
@@ -48,53 +52,64 @@ class FreeTurnWorkerService : Service() {
     private suspend fun runTunnel(config: String, relay: Boolean, tun: ParcelFileDescriptor, host: IFreeTurnHost) {
         try {
             tun.use { descriptor ->
-                val supervisor = host.asBinder()
-                supervisor.linkToDeath({ stopProcess() }, 0)
-                if (stopping.get()) return
-                Mobile.setLogBuffer(false)
-                Mobile.clearLogs()
-                val stateDir = FreeTurnVkSession.lockWorker(this@FreeTurnWorkerService)
-                Mobile.setStateDir(stateDir.absolutePath)
-                if (relay) {
-                    val session = FreeTurnVkSession.read(this@FreeTurnWorkerService)
-                        ?: throw FreeTurnFailure(FreeTurnError.AUTH)
-                    try {
-                        if (!Mobile.hasVKSession()) Mobile.setVKSession(session.cookies, session.userAgent)
-                    } catch (_: Exception) {
-                        throw FreeTurnFailure(FreeTurnError.AUTH)
-                    }
-                }
-                Mobile.setProtect { fd ->
-                    val protected = !stopping.get() && runCatching {
-                        ParcelFileDescriptor.fromFd(fd.toInt()).use(host::protect)
-                    }.getOrDefault(false)
-                    if (!protected && !stopping.get()) runCatching { host.failed(FreeTurnError.PROTECT.ordinal) }
-                    protected
-                }
-                Mobile.setEventSink(object : EventSink {
-                    override fun onVKAuthRequired() {
-                        if (!stopping.get()) {
-                            FreeTurnVkSession.invalidate(this@FreeTurnWorkerService)
-                            runCatching { host.failed(FreeTurnError.AUTH.ordinal) }
+                nativeLock.withLock {
+                    if (!FreeTurnLocalTransport.isSafeTunnel(config, relay)) throw FreeTurnFailure(FreeTurnError.CONFIG)
+                    val supervisor = host.asBinder()
+                    supervisor.linkToDeath({ stopProcess() }, 0)
+                    if (stopping.get()) return
+                    Mobile.setLogBuffer(false)
+                    Mobile.clearLogs()
+                    val stateDir = FreeTurnVkSession.lockWorker(this@FreeTurnWorkerService)
+                    Mobile.setStateDir(stateDir.absolutePath)
+                    if (relay) {
+                        val session = FreeTurnVkSession.read(this@FreeTurnWorkerService)
+                            ?: throw FreeTurnFailure(FreeTurnError.AUTH)
+                        try {
+                            if (!Mobile.hasVKSession()) Mobile.setVKSession(session.cookies, session.userAgent)
+                        } catch (_: Exception) {
+                            throw FreeTurnFailure(FreeTurnError.AUTH)
                         }
                     }
-                    override fun onCaptcha(url: String, manual: Boolean) {
-                        if (manual && url.isNotBlank() && !stopping.get()) {
-                            runCatching { host.failed(FreeTurnError.VERIFICATION_REQUIRED.ordinal) }
-                        }
+                    Mobile.setProtect { fd ->
+                        val protected = !stopping.get() && fd in 0..Int.MAX_VALUE.toLong() && runCatching {
+                            ParcelFileDescriptor.fromFd(fd.toInt()).use(host::protect)
+                        }.getOrDefault(false)
+                        if (!protected && !stopping.get()) runCatching { host.failed(FreeTurnError.PROTECT.ordinal) }
+                        protected
                     }
+                    Mobile.setEventSink(object : EventSink {
+                        override fun onVKAuthRequired() {
+                            if (!stopping.get()) {
+                                FreeTurnVkSession.invalidate(this@FreeTurnWorkerService)
+                                runCatching { host.failed(FreeTurnError.AUTH.ordinal) }
+                            }
+                        }
+                        override fun onCaptcha(url: String, manual: Boolean) {
+                            if (manual && url.isNotBlank() && !stopping.get()) {
+                                runCatching { host.failed(FreeTurnError.VERIFICATION_REQUIRED.ordinal) }
+                            }
+                        }
 
-                    override fun onVKCookiesUpdated(cookies: String) = Unit
-                    override fun onLog(level: String, message: String, timestamp: Long) = Unit
-                    override fun onState(state: String, streams: Long, total: Long, error: String) = Unit
-                })
-                val fd = descriptor.detachFd()
-                if (fd <= 0) {
-                    if (fd == 0) ParcelFileDescriptor.adoptFd(fd).close()
-                    host.failed(FreeTurnError.TUN.ordinal)
-                    return
+                        override fun onVKCookiesUpdated(cookies: String) = Unit
+                        override fun onLog(level: String, message: String, timestamp: Long) = Unit
+                        override fun onState(state: String, streams: Long, total: Long, error: String) = Unit
+                    })
+                    if (stopping.get()) return
+                    // StartTunnel owns a positive fd as soon as JNI accepts it, including on failure.
+                    val fd = descriptor.detachFd()
+                    if (fd <= 0) {
+                        if (fd == 0) ParcelFileDescriptor.adoptFd(fd).close()
+                        host.failed(FreeTurnError.TUN.ordinal)
+                        return
+                    }
+                    try {
+                        Mobile.startTunnel(config, fd.toLong())
+                    } catch (e: UnsatisfiedLinkError) {
+                        // JNI did not enter the native owner.
+                        runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                        throw e
+                    }
                 }
-                Mobile.startTunnel(config, fd.toLong())
             }
             while (!stopping.get()) {
                 val state = Mobile.getState()
@@ -134,7 +149,7 @@ class FreeTurnWorkerService : Service() {
         }
         scope.launch {
             try {
-                Mobile.stop()
+                nativeLock.withLock { Mobile.stop() }
             } finally {
                 Process.killProcess(Process.myPid())
             }
