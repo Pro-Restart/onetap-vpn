@@ -26,8 +26,11 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,9 +42,10 @@ import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.profiles.CatalogProfile
-import com.onetapvpn.update.AppRelease
 import com.onetapvpn.update.AppUpdateJob
 import com.onetapvpn.update.AppUpdates
+import com.onetapvpn.update.ReleaseCheck
+import com.onetapvpn.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -164,37 +168,34 @@ class MainActivity : ComponentActivity() {
             }
             val trafficSample by AppVpnService.traffic.collectAsState()
             val traffic = trafficSample?.takeIf { it.attemptId == current.attemptId && current.phase == SessionPhase.CONNECTED }?.display
-            val update = produceState(updates.visible()) {
+            var latestRelease by remember { mutableStateOf(updates.latest()) }
+            var updateResult by remember { mutableStateOf<ReleaseCheck?>(null) }
+            var showUpdates by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(updates) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (true) {
-                        value = updates.visible()
-                        withContext(Dispatchers.IO) { updates.refresh() }
-                        value = updates.visible()
+                        updateResult = withContext(Dispatchers.IO) { updates.refresh() }
+                        latestRelease = updates.latest()
                         delay(60_000)
                     }
                 }
             }
-            var dismissedTag by remember(update.value?.tag) { mutableStateOf<String?>(null) }
             OneTapTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (vkAuth) {
                         FreeTurnVkDialog(activityWindow = window, onDismiss = { vkAuth = false })
                         return@Surface
                     }
+                    if (showUpdates) {
+                        UpdatesScreen(updates, latestRelease, updateResult, onChecked = {
+                            latestRelease = updates.latest()
+                            updateResult = it
+                        }, onClose = { showUpdates = false })
+                        return@Surface
+                    }
                     MainScreen(
-                        update = update.value?.takeUnless { it.tag == dismissedTag },
-                        onDownloadUpdate = { release ->
-                            try {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.url))
-                                    .addCategory(Intent.CATEGORY_BROWSABLE))
-                            } catch (_: android.content.ActivityNotFoundException) {
-                                screen.message = "Браузер недоступен"
-                            }
-                        },
-                        onSnoozeUpdate = { release ->
-                            updates.snooze(release)
-                            dismissedTag = release.tag
-                        },
+                        hasUpdate = latestRelease?.isNewerThan(BuildConfig.VERSION_NAME) == true,
+                        onOpenUpdates = { showUpdates = true },
                         profiles = screen.profiles,
                         selectedId = screen.selected?.id,
                         selectedProfile = screen.selected?.profile,
@@ -205,7 +206,7 @@ class MainActivity : ComponentActivity() {
                         vpnStatus = current.displayText(),
                         activeName = if (current.canDisconnect) screen.profiles
                             .firstOrNull { it.id == current.catalogId }?.let { catalogDisplayName(it, screen.profiles) }
-                            ?: current.label?.let(::profileDisplayName) else null,
+                            ?: current.label else null,
                         phase = current.phase,
                         canDisconnect = current.canDisconnect,
                         traffic = traffic,
@@ -303,7 +304,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        requestNotifications(profile.copy(catalogId = entry.id))
+        requestNotifications(profile.copy(label = catalogDisplayName(entry, screen.profiles), catalogId = entry.id))
     }
 
     private fun requestNotifications(profile: ServerProfile) {
@@ -340,9 +341,8 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(
-    update: AppRelease?,
-    onDownloadUpdate: (AppRelease) -> Unit,
-    onSnoozeUpdate: (AppRelease) -> Unit,
+    hasUpdate: Boolean,
+    onOpenUpdates: () -> Unit,
     profiles: List<CatalogProfile>,
     selectedId: UUID?,
     selectedProfile: ServerProfile?,
@@ -373,6 +373,7 @@ private fun MainScreen(
     val selectionEnabled = canChangeCatalog && phase != SessionPhase.DISCONNECTING
     var selectingServer by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf<ProfileCategory?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
 
     Scaffold(
         containerColor = colors.background,
@@ -392,7 +393,30 @@ private fun MainScreen(
                             Text("· $bypassCount", maxLines = 1)
                         }
                     }
-                    TextButton(onClick = onOpenVk, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("VK") }
+                    Box {
+                        IconButton(
+                            onClick = { menuOpen = true },
+                            modifier = Modifier.semantics {
+                                contentDescription = if (hasUpdate) "Меню. Доступно обновление" else "Меню"
+                            }
+                        ) {
+                            BadgedBox(badge = { if (hasUpdate) Badge() }) { Text("⋮", fontSize = 24.sp) }
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { Text("VK") }, onClick = {
+                                menuOpen = false
+                                onOpenVk()
+                            })
+                            DropdownMenuItem(
+                                text = { Text("Обновления") },
+                                trailingIcon = if (hasUpdate) { { Badge { Text("Новое") } } } else null,
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenUpdates()
+                                }
+                            )
+                        }
+                    }
                 }
             )
         }
@@ -418,12 +442,6 @@ private fun MainScreen(
                 storageMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
                 if (onCancelSubscription != null) {
                     TextButton(onClick = onCancelSubscription) { Text("Отменить загрузку подписки") }
-                }
-                update?.let { release ->
-                    Row {
-                        TextButton(onClick = { onDownloadUpdate(release) }) { Text("Скачать обновление") }
-                        TextButton(onClick = { onSnoozeUpdate(release) }) { Text("Позже") }
-                    }
                 }
                 SelectedServerCard(
                     entry = current,

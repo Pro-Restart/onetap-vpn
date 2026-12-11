@@ -2,6 +2,7 @@ package com.onetapvpn.ui
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.parser.FreeTurnMode
+import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.profiles.CatalogProfile
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
@@ -50,19 +51,23 @@ internal fun profileCategory(entry: CatalogProfile): ProfileCategory = when (ent
 }
 
 private val technicalTrustTunnelName = Regex(
-    """(?i)(?:trusttunnel(?:\s*·\s*|\s+))?[0-9a-f]{4,}|trusttunnel"""
+    """(?i)(?:trusttunnel(?:\s*·\s*|\s+))?(?:[0-9a-f]{4,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|trusttunnel"""
 )
 
 internal fun catalogDisplayName(entry: CatalogProfile, profiles: List<CatalogProfile> = emptyList()): String {
-    val name = entry.profile.label
-    if (entry.profile.engine == Engine.TRUSTTUNNEL &&
-        (name.isBlank() || technicalTrustTunnelName.matches(name.trim()))) {
-        val trustTunnelProfiles = profiles.filter { it.profile.engine == Engine.TRUSTTUNNEL }
-        val index = trustTunnelProfiles.indexOfFirst { it.id == entry.id }
-        return if (trustTunnelProfiles.size > 1 && index >= 0) "TrustTunnel · Быстрый узел ${index + 1}"
-        else "TrustTunnel · Быстрый узел"
+    if (entry.profile.engine == Engine.FREETURN) {
+        val mode = entry.freeTurnMode ?: (entry.connectionConfig() as? FreeTurnImport.Valid)?.profile?.mode
+        return if (mode == FreeTurnMode.DIRECT) FAST_WIREGUARD_LABEL else BYPASS_LABEL
     }
-    if (entry.profile.engine != Engine.FREETURN ||
-        name !in setOf("FreeTurn", "FreeTurn Direct", "FreeTurn Relay", "FreeTurn Relay · требуется настройка")) return name
-    return if (entry.freeTurnMode == FreeTurnMode.DIRECT) "WireGuard · Самый быстрый" else BYPASS_LABEL
+    if (entry.needsTrustTunnelName()) {
+        val index = profiles.filter { it.needsTrustTunnelName() }.indexOfFirst { it.id == entry.id }
+        return if (index > 0) "$TRUST_TUNNEL_LABEL ${index + 1}" else TRUST_TUNNEL_LABEL
+    }
+    return profileDisplayName(entry.profile.label)
+}
+
+private fun CatalogProfile.needsTrustTunnelName(): Boolean {
+    if (profile.engine != Engine.TRUSTTUNNEL) return false
+    val name = cleanTunnelLabel(profile.label)
+    return name.isBlank() || technicalTrustTunnelName.matches(name)
 }

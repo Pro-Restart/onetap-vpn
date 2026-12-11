@@ -15,7 +15,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class FreeTurnError(message: String) {
     ABI("Этот режим доступен только на устройствах Android с процессором ARM."),
-    RELEASE_UNVERIFIED("Этот режим пока доступен только в тестовой сборке."),
     PERMISSION("Системное разрешение VPN отсутствует или отозвано."),
     CONFIG("Не удалось применить настройки подключения."),
     TUN("Не удалось создать VPN-интерфейс."),
@@ -45,9 +44,8 @@ internal fun requireFreeTurnProfile(link: String): FreeTurnProfile = when (val r
     is FreeTurnImport.Invalid -> throw SessionFailure(result.error.message)
 }
 
-internal fun freeTurnUnavailable(abi: String?, debug: Boolean): FreeTurnError? = when {
+internal fun freeTurnUnavailable(abi: String?): FreeTurnError? = when {
     abi != "arm64-v8a" && abi != "armeabi-v7a" -> FreeTurnError.ABI
-    !debug -> FreeTurnError.RELEASE_UNVERIFIED
     else -> null
 }
 

@@ -7,7 +7,6 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.compose.runtime.snapshotFlow
 import com.onetapvpn.ui.MainActivity
-import com.onetapvpn.ui.profileDisplayName
 import com.onetapvpn.ui.ProcessProfileCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +27,7 @@ class OneTapVpnTileService : TileService() {
                 qsTile?.apply {
                     state = if (session.canDisconnect) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
                     label = when {
-                        session.phase == SessionPhase.CONNECTED && session.label != null -> "Подключено: ${profileDisplayName(session.label)}"
+                        session.phase == SessionPhase.CONNECTED && session.label != null -> "Подключено: ${session.label}"
                         session.canDisconnect -> session.displayText()
                         else -> "Отключено"
                     }
@@ -67,7 +66,7 @@ class OneTapVpnTileService : TileService() {
             val catalog = ProcessProfileCatalog.get(application)
             withTimeoutOrNull(2_000) { snapshotFlow { catalog.loadingCatalog }.first { !it } }
             if (AppVpnService.states(this@OneTapVpnTileService).value.canDisconnect) return@launch
-            val profile = catalog.selected?.backgroundProfile(this@OneTapVpnTileService)
+            val profile = catalog.selected?.backgroundProfile(this@OneTapVpnTileService, catalog.profiles)
             if (profile == null || runCatching { AppVpnService.start(this@OneTapVpnTileService, profile) }.isFailure) {
                 openApp()
             }

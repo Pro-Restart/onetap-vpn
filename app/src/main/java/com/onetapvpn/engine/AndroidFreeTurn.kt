@@ -14,7 +14,6 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
-import com.onetapvpn.BuildConfig
 import com.freeturn.core.mobile.Mobile
 import com.onetapvpn.parser.FreeTurnMode
 import java.lang.ref.WeakReference
@@ -37,8 +36,7 @@ internal object AndroidFreeTurn {
 
     fun prepare(context: Context, link: String): PreparedVpnSession {
         val parsed = requireFreeTurnProfile(link)
-        val abis = if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS
-        freeTurnUnavailable(abis.firstOrNull(), BuildConfig.DEBUG)?.let(::fail)
+        freeTurnUnavailable(freeTurnProcessAbi())?.let(::fail)
         val host = currentHost?.takeIf { it.get() != null } ?: fail(FreeTurnError.TUN)
         if (VpnService.prepare(context) != null) fail(FreeTurnError.PERMISSION)
 
@@ -61,6 +59,9 @@ internal object AndroidFreeTurn {
 
     private fun fail(code: FreeTurnError): Nothing = throw FreeTurnFailure(code)
 }
+
+internal fun freeTurnProcessAbi(): String? =
+    (if (Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS).firstOrNull()
 
 private fun externalNetwork(context: Context, requireInternet: Boolean) = callbackFlow<Set<Network>?> {
     val manager = context.getSystemService(ConnectivityManager::class.java)

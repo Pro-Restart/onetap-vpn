@@ -41,9 +41,9 @@ TUN-интерфейс не создавался.
 
 ## FreeTurn
 
-Поддерживаемые ABI SDK — `arm64-v8a` и `armeabi-v7a`. На `x86_64` FreeTurn сообщает о несовместимости до загрузки JNI. Для Relay в debug требуется VK-сессия. Откройте «Сессия VK для FreeTurn», чтобы войти в WebView или импортировать cookies своего аккаунта. Для сброса остановите FreeTurn и выберите «Очистить сессию». Подключение в release закрыто.
+Режимы «WireGuard · Самый быстрый» и «Обход белых» доступны в Debug и Release для `arm64-v8a` и `armeabi-v7a`. Для «Обхода белых» требуется VK-сессия. Откройте «VK» в меню, чтобы войти или импортировать cookies своего аккаунта. Для сброса остановите туннель и выберите «Выйти из аккаунта».
 
-При сборке Gradle получает официальный `freeturn.aar` v5.0.0 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v5.0.0/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v5.0.0)
+При сборке Gradle получает официальный `freeturn.aar` v5.1.0 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v5.1.0/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v5.1.0)
 
 FreeTurn запускает ядро в отдельном процессе. Перед переключением OneTap запрашивает остановку и ждёт подтверждения завершения процесса. Профиль `freeturn://` требует версию, провайдера и `peer`. Для подключения обоих режимов нужен WG/AWG-конфиг. Для Relay также нужен звонок ВК. Если `vk` или `wg` отсутствуют, приложение предложит ввести их перед подключением. Одна ссылка на звонок профиля не создаёт.
 
@@ -95,3 +95,5 @@ app/src/main/java/com/onetapvpn/
 `./gradlew assembleRelease` собирает отдельные файлы `app-arm64-v8a-release.apk` и `app-armeabi-v7a-release.apk` в `app/build/outputs/apk/release/`. Для современных ARM-смартфонов выбирайте `arm64-v8a`, для 32-битных ARM-устройств — `armeabi-v7a`. Без внешнего ключа локальная сборка создаёт и переиспользует отдельный ключ в Gradle User Home. Для подписи постоянным ключом доступны `keystore.properties` (storeFile, storePassword, keyAlias, keyPassword) или переменные `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Обновление установленного APK требует той же подписи.
 
 Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z или вручную для существующего тега. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет подпись и упаковку обоих APK, затем публикует в Releases `OneTapVPN-<tag>.apk` для ARM64 и `OneTapVPN-<tag>-armeabi-v7a.apk` для 32-битных ARM-устройств.
+
+Чтобы установить следующий выпуск на телефоне, откройте «Меню → Обновления» и нажмите «Скачать и установить». Приложение подберёт APK, а Android запросит подтверждение установки и, при необходимости, разрешение на установку из этого источника.

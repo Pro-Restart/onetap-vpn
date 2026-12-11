@@ -33,7 +33,8 @@ class ProfileCategoriesTest {
         assertEquals(ProfileCategory.WIREGUARD, profileCategory(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
         assertTrue(ProfileCategory.WIREGUARD.description.contains("Вход в VK не нужен"))
         assertTrue(ProfileCategory.BYPASS.description.contains("звонок VK"))
-        assertEquals("Sample", catalogDisplayName(entry))
+        assertEquals("WireGuard · Самый быстрый", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
+        assertEquals("Обход белых", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.RELAY)))
         assertEquals("Обход белых", ProfileCategory.BYPASS.title)
         assertTrue(ProfileCategory.BYPASS.description.contains("белых списков"))
     }
@@ -44,9 +45,9 @@ class ProfileCategoriesTest {
         val second = entry("TRUSTTUNNEL · 15af")
         val named = entry("Финляндия · Дом")
         val profiles = listOf(first, second, named)
-        assertEquals("TrustTunnel · Быстрый узел 1", catalogDisplayName(first, profiles))
-        assertEquals("TrustTunnel · Быстрый узел 2", catalogDisplayName(second, profiles))
-        assertEquals("TrustTunnel · Быстрый узел", catalogDisplayName(entry("")))
+        assertEquals("TrustTunnel · Основной", catalogDisplayName(first, profiles))
+        assertEquals("TrustTunnel · Основной 2", catalogDisplayName(second, profiles))
+        assertEquals("TrustTunnel · Основной", catalogDisplayName(entry("")))
         assertEquals(named.profile.label, catalogDisplayName(named, profiles))
     }
 

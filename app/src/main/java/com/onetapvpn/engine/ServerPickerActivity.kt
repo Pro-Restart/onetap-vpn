@@ -64,7 +64,7 @@ class ServerPickerActivity : ComponentActivity() {
                     val entries = withContext(Dispatchers.IO) {
                         profiles.filter {
                             ensureActive()
-                            it.id == state.catalogId || it.backgroundProfile(applicationContext) != null
+                            it.id == state.catalogId || it.backgroundProfile(applicationContext, profiles) != null
                         }
                     }
                     displayedEntries.value = entries

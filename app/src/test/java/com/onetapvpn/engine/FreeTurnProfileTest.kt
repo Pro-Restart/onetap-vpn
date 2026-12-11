@@ -227,11 +227,11 @@ class FreeTurnProfileTest {
         assertEquals(disabled, parse(link("wg" to disabled)).wireGuard)
     }
 
-    @Test fun `both modes use the ARM debug availability policy`() {
-        assertNull(freeTurnUnavailable("arm64-v8a", debug = true))
-        assertNull(freeTurnUnavailable("armeabi-v7a", debug = true))
-        assertEquals(FreeTurnError.ABI, freeTurnUnavailable("x86_64", debug = true))
-        assertEquals(FreeTurnError.RELEASE_UNVERIFIED, freeTurnUnavailable("arm64-v8a", debug = false))
+    @Test fun `both release ARM ABIs use the same availability policy as debug`() {
+        assertNull(freeTurnUnavailable("arm64-v8a"))
+        assertNull(freeTurnUnavailable("armeabi-v7a"))
+        assertEquals(FreeTurnError.ABI, freeTurnUnavailable("x86_64"))
+        assertEquals(FreeTurnError.ABI, freeTurnUnavailable(null))
     }
 
     @Test fun `relay drafts only request missing fields and completion is revalidated`() {
