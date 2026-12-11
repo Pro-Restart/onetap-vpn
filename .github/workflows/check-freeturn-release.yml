@@ -1,26 +1,32 @@
-name: Update FreeTurn SDK
+name: Update Android SDK
 
 on:
   schedule:
     - cron: '25 6 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: check-freeturn-release
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  update:
+  validate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
+    permissions:
+      contents: read
+    outputs:
+      base: ${{ steps.candidate.outputs.base }}
+      repository: ${{ steps.candidate.outputs.repository }}
+      tag: ${{ steps.candidate.outputs.tag }}
+      digest: ${{ steps.candidate.outputs.digest }}
     env:
       ANDROID_NDK_VERSION: '28.2.13676358'
       GOTOOLCHAIN: local
@@ -30,146 +36,189 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - name: Check stable app and core releases
+
+      - name: Check and verify the latest stable SDK
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/hackdiaz-dev/turn-proxy-android/releases/latest > "$RUNNER_TEMP/ft-app.json"
-          gh api repos/hackdiaz-dev/free-turn-proxy/releases/latest > "$RUNNER_TEMP/ft-core.json"
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/update-sdk.py check
 
-          tmp = Path(os.environ["RUNNER_TEMP"])
-          gradle_file = Path("app/build.gradle.kts")
-          gradle = gradle_file.read_text()
-          pin = r'^val freeTurnVersion = "(v[0-9.]+)"$'
-          current, = re.findall(pin, gradle, re.M)
-
-          def version(tag):
-              if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
-                  raise ValueError("Invalid stable version")
-              return tuple(map(int, tag[1:].split(".")))
-
-          app = json.loads((tmp / "ft-app.json").read_text())
-          core = json.loads((tmp / "ft-core.json").read_text())
-          tag = core["tag_name"]
-          version(app["tag_name"])
-          if any(r["draft"] or r["prerelease"] for r in (app, core)) or version(tag) <= version(current):
-              raise SystemExit(0)
-
-          url = f"https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/{tag}/freeturn.aar"
-          asset, = (a for a in core["assets"] if a["name"] == "freeturn.aar" and a["browser_download_url"] == url)
-          archive = Path(f"app/build/freeturn/{tag}/freeturn.aar")
-          archive.parent.mkdir(parents=True, exist_ok=True)
-          subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2",
-                          "--output", str(archive), url], check=True)
-          with archive.open("rb") as stream:
-              digest = hashlib.file_digest(stream, "sha256").hexdigest()
-          if asset.get("digest") != f"sha256:{digest}":
-              raise SystemExit("SDK digest differs from the official release metadata")
-          gradle, count = re.subn(r'^    val expected = "[a-f0-9]{64}"$', f'    val expected = "{digest}"', gradle, flags=re.M)
-          if count != 1:
-              raise SystemExit("Expected exactly one SDK digest pin")
-          gradle_file.write_text(re.sub(pin, f'val freeTurnVersion = "{tag}"', gradle, flags=re.M))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print(f"tag={tag}", f"app_tag={app['tag_name']}", f"aar={archive}", f"sha256={digest}", sep="\n", file=out)
-          PY
       - uses: actions/setup-go@v5
-        if: steps.candidate.outputs.tag != ''
+        if: steps.candidate.outputs.aar != ''
         with:
           go-version: '1.26.11'
-          cache-dependency-path: mihomo-bridge/go.sum
+          cache: false
+
       - uses: actions/setup-java@v4
-        if: steps.candidate.outputs.tag != ''
+        if: steps.candidate.outputs.aar != ''
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build and verify isolated Mihomo bindings
-        if: steps.candidate.outputs.tag != ''
+
+      - name: Verify isolation, run JVM tests and build release APKs
+        if: steps.candidate.outputs.aar != ''
         env:
           FREETURN_AAR: ${{ steps.candidate.outputs.aar }}
+          GPR_USER: ${{ secrets.GPR_USER }}
+          GPR_KEY: ${{ secrets.GPR_KEY }}
         run: |
+          bash -eo pipefail <<'SH' 2>&1 | tee "$RUNNER_TEMP/sdk-build.log"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           (set +o pipefail; yes | "$sdkmanager" --licenses)
-          "$sdkmanager" "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          "$sdkmanager" "platforms;android-35" "build-tools;36.0.0" "ndk;$ANDROID_NDK_VERSION"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
           python3 mihomo-bridge/scripts/verify-aar.py app/libs/mihomo.aar "$FREETURN_AAR"
-      - name: Run JVM tests and build debug APK
-        id: build
-        if: steps.candidate.outputs.tag != ''
+          # Enable the project's local signing key for this disposable validation build.
+          env -u CI ./gradlew --no-daemon --console=plain testDebugUnitTest assembleRelease
+          SH
+
+      - name: Prepare build diagnostics for GitHub Issues
+        id: diagnostics
+        if: failure() && steps.candidate.outputs.tag != ''
         env:
           GPR_USER: ${{ secrets.GPR_USER }}
           GPR_KEY: ${{ secrets.GPR_KEY }}
         run: |
-          bash ./gradlew testDebugUnitTest assembleDebug --console=plain 2>&1 | tee "$RUNNER_TEMP/freeturn-build.log"
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import quote
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          log = temp / "sdk-build.log"
+          if log.is_file():
+              lines = log.read_text(errors="replace").splitlines()
+              errors = re.compile(r"^(?:e: |ERROR:|Error:|.* FAILED$|.* contains conflicting|\* What went wrong:|> )")
+              excerpt = "\n".join(line for line in lines if errors.search(line))
+              for name in ("GPR_USER", "GPR_KEY"):
+                  if secret := os.environ.get(name):
+                      excerpt = excerpt.replace(secret, "***").replace(quote(secret, safe=""), "***")
+              excerpt = re.sub(r"""(https?://[^\s?'"]+)\?[^\s'"]+""", r"\1?[redacted]", excerpt)
+              (temp / "sdk-error.txt").write_text(excerpt[-12000:])
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("available=true", file=out)
+          PY
+
       - uses: actions/upload-artifact@v4
-        id: apk
-        if: steps.candidate.outputs.tag != ''
+        if: failure() && steps.diagnostics.outputs.available == 'true'
         with:
-          name: OneTapVPN-debug-apk-${{ steps.candidate.outputs.tag }}
-          path: |
-            app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
-            app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
-          if-no-files-found: error
-      - name: Open or update the SDK pull request
-        if: steps.apk.outcome == 'success'
+          name: sdk-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-error.txt
+          retention-days: 7
+
+  report:
+    needs: validate
+    if: failure() && needs.validate.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: sdk-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+
+      - name: Create or update the failure issue
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.candidate.outputs.tag }}
-          APP_TAG: ${{ steps.candidate.outputs.app_tag }}
-          SHA256: ${{ steps.candidate.outputs.sha256 }}
-          APK_URL: ${{ steps.apk.outputs.artifact-url }}
+          SDK_TAG: ${{ needs.validate.outputs.tag }}
+          SDK_REPOSITORY: ${{ needs.validate.outputs.repository }}
         run: |
-          branch="automation/freeturn-$TAG"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git add app/build.gradle.kts
-          git commit -m "Update FreeTurn SDK to $TAG"
-          gh auth setup-git
-          if ! git ls-remote --exit-code --heads origin "refs/heads/$branch"; then
-            git push origin "$branch"
-          fi
-          body="$RUNNER_TEMP/freeturn-pr.md"
-          cat > "$body" <<EOF
-          Android upstream release: $APP_TAG
-          Core AAR release: $TAG
-          SHA-256: $SHA256
-
-          JVM tests, debug build and Java/JNI isolation checks passed.
-
-          [Download Debug APK]($APK_URL)
-          EOF
-          pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
-          if [[ -z "$pr" ]]; then
-            gh pr create --head "$branch" --base main --title "Update FreeTurn SDK to $TAG" --body-file "$body"
-          else
-            gh pr edit "$pr" --body-file "$body"
-          fi
-      - name: Report build failure
-        if: failure() && steps.candidate.outputs.tag != '' && steps.apk.outcome != 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.candidate.outputs.tag }}
-        run: |
-          title="FreeTurn $TAG compatibility check failed"
-          issue=$(gh issue list --state open --search "$title in:title" --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
-          body="$RUNNER_TEMP/freeturn-issue.md"
-          echo "Build and diagnostics: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > "$body"
-          if [[ -f "$RUNNER_TEMP/freeturn-build.log" ]]; then
-            echo >> "$body"
-            # Copy task names and compiler locations only. Full output stays in the Action log.
-            grep -Eo '^> Task :[A-Za-z0-9:_-]+ FAILED|^e: file:///[^[:space:]]+/app/src/[A-Za-z0-9/_.-]+:[0-9]+:[0-9]+' "$RUNNER_TEMP/freeturn-build.log" | tail -20 >> "$body" || true
-          fi
-          if [[ -z "$issue" ]]; then
-            gh issue create --title "$title" --body-file "$body"
-          else
+          gh label create sdk-update-failed --color B60205 --description "SDK update failed validation" --force
+          title="FreeTurn ${SDK_REPOSITORY#*/} $SDK_TAG compatibility check failed"
+          issue=$(gh issue list --state all --label sdk-update-failed --limit 1000 \
+            --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          body="$RUNNER_TEMP/sdk-issue.md"
+          {
+            echo "SDK: https://github.com/$SDK_REPOSITORY/releases/tag/$SDK_TAG"
+            echo "Validation log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            if [[ -s "$RUNNER_TEMP/sdk-error.txt" ]]; then
+              echo
+              sed 's/^/    /' "$RUNNER_TEMP/sdk-error.txt"
+            fi
+          } > "$body"
+          if [[ -n "$issue" ]]; then
             gh issue edit "$issue" --body-file "$body"
+            if [[ "$(gh issue view "$issue" --json state --jq .state)" == CLOSED ]]; then
+              gh issue reopen "$issue"
+            fi
+          else
+            gh issue create --title "$title" --label sdk-update-failed --body-file "$body"
           fi
+
+  commit:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+      sha: ${{ steps.push.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Increment the app version
+        id: version
+        if: needs.validate.outputs.digest != ''
+        env:
+          SDK_REPOSITORY: ${{ needs.validate.outputs.repository }}
+          SDK_TAG: ${{ needs.validate.outputs.tag }}
+          SDK_DIGEST: ${{ needs.validate.outputs.digest }}
+        run: python3 .github/scripts/update-sdk.py bump
+
+      - name: Push the tested update and its annotated tag atomically
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if [[ -n "$APP_TAG" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/build.gradle.kts
+            git commit -m "Update bundled Android SDK" -m "SDK-Release-Tag: $APP_TAG"
+            git tag -a "$APP_TAG" -m "OneTap VPN $APP_TAG"
+            sha=$(git rev-parse HEAD)
+            gh auth setup-git
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$APP_TAG"
+          else
+            # Resume publishing a previously pushed SDK update after an interrupted release.
+            sha=$(git log -1 --format=%H --grep='^SDK-Release-Tag: v')
+            [[ -n "$sha" ]] || exit 0
+            APP_TAG=$(git show -s --format='%(trailers:key=SDK-Release-Tag,valueonly)' "$sha")
+            [[ "$APP_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$(git rev-parse "refs/tags/$APP_TAG^{commit}")" == "$sha" ]]
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+            if grep -Fxq -- "$APP_TAG" <<< "$published"; then
+              exit 0
+            fi
+          fi
+          echo "tag=$APP_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: commit
+    if: needs.commit.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-release.yml
+    with:
+      tag: ${{ needs.commit.outputs.tag }}
+      sha: ${{ needs.commit.outputs.sha }}
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      GPR_USER: ${{ secrets.GPR_USER }}
+      GPR_KEY: ${{ secrets.GPR_KEY }}

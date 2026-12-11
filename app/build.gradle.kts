@@ -100,7 +100,7 @@ android {
         minSdk = 26
         targetSdk = 34
         resourceConfigurations += listOf("ru", "en")
-        versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("2").get().toInt()
+        versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("1000001").get().toInt()
         versionName = providers.gradleProperty("onetapReleaseVersion").orElse("1.0.1").get()
     }
 
@@ -150,11 +150,12 @@ android {
     }
 }
 
+val freeTurnRepository = "hackdiaz-dev/free-turn-proxy"
 val freeTurnVersion = "v5.1.0"
 val freeTurnArchive = layout.buildDirectory.file("freeturn/$freeTurnVersion/freeturn.aar")
 val prepareFreeTurnAar = tasks.register("prepareFreeTurnAar") {
     val expected = "35a1949381ba1625ab2c59e77515deeb7512e96c1de7b558073d4b5ff2513bcf"
-    val url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/$freeTurnVersion/freeturn.aar"
+    val url = "https://github.com/$freeTurnRepository/releases/download/$freeTurnVersion/freeturn.aar"
     val offline = gradle.startParameter.isOffline
     outputs.file(freeTurnArchive)
     outputs.upToDateWhen { false }

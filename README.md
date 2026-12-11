@@ -43,7 +43,7 @@ TUN-интерфейс не создавался.
 
 Режимы «WireGuard · Самый быстрый» и «Обход белых» доступны в Debug и Release для `arm64-v8a` и `armeabi-v7a`. Для «Обхода белых» требуется VK-сессия. Откройте «VK» в меню, чтобы войти или импортировать cookies своего аккаунта. Для сброса остановите туннель и выберите «Выйти из аккаунта».
 
-При сборке Gradle получает официальный `freeturn.aar` v5.1.0 и проверяет закреплённую SHA-256. Для офлайн-сборки положите скачанный релизный AAR по пути `app/build/freeturn/v5.1.0/freeturn.aar`. Поведение SDK и референсного клиента сверено по открытым исходникам. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android) · [Релиз SDK](https://github.com/hackdiaz-dev/free-turn-proxy/releases/tag/v5.1.0)
+При сборке Gradle загружает официальный `freeturn.aar` и сверяет SHA-256 с `app/build.gradle.kts`. Для офлайн-сборки положите AAR закреплённой версии в `app/build/freeturn/<версия>/freeturn.aar`. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android)
 
 FreeTurn запускает ядро в отдельном процессе. Перед переключением OneTap запрашивает остановку и ждёт подтверждения завершения процесса. Профиль `freeturn://` требует версию, провайдера и `peer`. Для подключения обоих режимов нужен WG/AWG-конфиг. Для Relay также нужен звонок ВК. Если `vk` или `wg` отсутствуют, приложение предложит ввести их перед подключением. Одна ссылка на звонок профиля не создаёт.
 
@@ -94,7 +94,9 @@ app/src/main/java/com/onetapvpn/
 
 `./gradlew assembleRelease` собирает отдельные файлы `app-arm64-v8a-release.apk` и `app-armeabi-v7a-release.apk` в `app/build/outputs/apk/release/`. Для современных ARM-смартфонов выбирайте `arm64-v8a`, для 32-битных ARM-устройств — `armeabi-v7a`. Без внешнего ключа локальная сборка создаёт и переиспользует отдельный ключ в Gradle User Home. Для подписи постоянным ключом доступны `keystore.properties` (storeFile, storePassword, keyAlias, keyPassword) или переменные `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Обновление установленного APK требует той же подписи.
 
-Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z или вручную для существующего тега. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет подпись и упаковку обоих APK, затем публикует в Releases `OneTapVPN-<tag>.apk` для ARM64 и `OneTapVPN-<tag>-armeabi-v7a.apk` для 32-битных ARM-устройств.
+Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z, вручную для существующего тега или по вызову из workflow обновления SDK. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет изоляцию и подпись, затем публикует в Releases `OneTapVPN-<tag>.apk` для ARM64 и `OneTapVPN-<tag>-armeabi-v7a.apk` для 32-битных ARM-устройств.
+
+Workflow **Update Android SDK** проверяет стабильный релиз Android-референса ежедневно и по ручному запуску с `main`. Пока Android-референс публикует только APK, workflow берёт SDK из стабильного релиза ядра. После проверки SHA-256, изоляции, JVM-тестов и релизной сборки он увеличивает `versionCode` и патч-версию, отправляет одним пушем коммит в `main` и аннотированный тег, затем вызывает workflow подписанного релиза. При сбое проверки кандидата он обновляет Issue с меткой `sdk-update-failed` и ссылкой на запуск.
 
 Для локальной сборки `v1.0.1`, предназначенной для обновления опубликованного APK, передайте `-PonetapReleaseVersionCode=1000001`. GitHub Actions вычисляет этот код из тега автоматически.
 
