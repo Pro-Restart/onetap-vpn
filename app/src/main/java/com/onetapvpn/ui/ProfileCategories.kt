@@ -3,6 +3,7 @@ package com.onetapvpn.ui
 import com.onetapvpn.model.Engine
 import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.FreeTurnImport
+import com.onetapvpn.parser.uriProfileName
 import com.onetapvpn.profiles.CatalogProfile
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
@@ -39,7 +40,7 @@ internal fun protocolCategoryForType(type: String?): ProfileCategory = when (typ
 }
 
 internal fun profileCategory(entry: CatalogProfile): ProfileCategory = when (entry.profile.engine) {
-    Engine.FREETURN -> if (entry.freeTurnMode == FreeTurnMode.DIRECT) ProfileCategory.WIREGUARD else ProfileCategory.BYPASS
+    Engine.FREETURN -> if (entry.isFreeTurnDirect()) ProfileCategory.WIREGUARD else ProfileCategory.BYPASS
     Engine.AMNEZIA_WG -> ProfileCategory.WIREGUARD
     Engine.TRUSTTUNNEL -> ProfileCategory.TRUSTTUNNEL
     Engine.MIHOMO -> runCatching {
@@ -50,24 +51,27 @@ internal fun profileCategory(entry: CatalogProfile): ProfileCategory = when (ent
     else -> ProfileCategory.OTHER
 }
 
-private val technicalTrustTunnelName = Regex(
-    """(?i)(?:trusttunnel(?:\s*·\s*|\s+))?(?:[0-9a-f]{4,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|trusttunnel"""
-)
+private val legacyTrustTunnelLabel = Regex("""TrustTunnel · [0-9a-f]{4}""", RegexOption.IGNORE_CASE)
+private val legacyFreeTurnLabels = setOf("FreeTurn", "FreeTurn Direct", "FreeTurn Relay", "FreeTurn Relay · требуется настройка")
+
+private fun CatalogProfile.isFreeTurnDirect(): Boolean =
+    (freeTurnMode ?: (connectionConfig() as? FreeTurnImport.Valid)?.profile?.mode) == FreeTurnMode.DIRECT
+
+internal fun freeTurnModeLabel(entry: CatalogProfile): String? =
+    if (entry.profile.engine != Engine.FREETURN) null
+    else if (entry.isFreeTurnDirect()) FAST_WIREGUARD_LABEL else BYPASS_LABEL
 
 internal fun catalogDisplayName(entry: CatalogProfile, profiles: List<CatalogProfile> = emptyList()): String {
-    if (entry.profile.engine == Engine.FREETURN) {
-        val mode = entry.freeTurnMode ?: (entry.connectionConfig() as? FreeTurnImport.Valid)?.profile?.mode
-        return if (mode == FreeTurnMode.DIRECT) FAST_WIREGUARD_LABEL else BYPASS_LABEL
-    }
     if (entry.needsTrustTunnelName()) {
         val index = profiles.filter { it.needsTrustTunnelName() }.indexOfFirst { it.id == entry.id }
         return if (index > 0) "$TRUST_TUNNEL_LABEL ${index + 1}" else TRUST_TUNNEL_LABEL
     }
-    return profileDisplayName(entry.profile.label)
+    if (entry.profile.engine == Engine.FREETURN && entry.profile.label in legacyFreeTurnLabels &&
+        uriProfileName(entry.profile.rawLink) == null) return requireNotNull(freeTurnModeLabel(entry))
+    return profileDisplayName(entry.profile.label) ?: freeTurnModeLabel(entry)
+        ?: "Сервер ${(profiles.indexOfFirst { it.id == entry.id } + 1).coerceAtLeast(1)}"
 }
 
-private fun CatalogProfile.needsTrustTunnelName(): Boolean {
-    if (profile.engine != Engine.TRUSTTUNNEL) return false
-    val name = cleanTunnelLabel(profile.label)
-    return name.isBlank() || technicalTrustTunnelName.matches(name)
-}
+private fun CatalogProfile.needsTrustTunnelName(): Boolean = profile.engine == Engine.TRUSTTUNNEL &&
+    (profileDisplayName(profile.label) == null ||
+        legacyTrustTunnelLabel.matches(profile.label) && uriProfileName(profile.rawLink) == null)

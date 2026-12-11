@@ -2,8 +2,6 @@ package com.onetapvpn.parser
 
 import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
-import java.net.URLDecoder
-import java.util.UUID
 
 object LinkParser {
 
@@ -26,7 +24,9 @@ object LinkParser {
         val text = line.trim().removePrefix("\uFEFF")
         if (text.startsWith('#')) sequenceOf(text)
         else text.splitToSequence(uriSeparator).flatMap {
-            if (MihomoProfiles.recognizes(it.trim()) || isSubscriptionUrl(it.trim())) sequenceOf(it)
+            val link = it.trim()
+            if (MihomoProfiles.recognizes(link) || isSubscriptionUrl(link) ||
+                '#' in link && link.substringBefore("://").lowercase() in namedSchemes) sequenceOf(it)
             else it.splitToSequence(',')
         }
     }
@@ -61,8 +61,6 @@ object LinkParser {
             }
             if (profiles.size == previousSize) {
                 unrecognized++
-            } else if (subscription && profiles[previousSize].engine !in setOf(Engine.MIHOMO, Engine.FREETURN)) {
-                decodedLabel(link)?.let { profiles[previousSize] = profiles[previousSize].copy(label = it) }
             }
         }
         return ImportReport(profiles, errors, unrecognized, mihomoRejected)
@@ -90,13 +88,13 @@ object LinkParser {
         return ServerProfile(
             engine = engine,
             rawLink = link,
-            label = extractLabel(link, engine)
+            label = uriProfileName(link).orEmpty()
         )
     }
 
     private fun freeTurnProfile(link: String, result: FreeTurnImport): ServerProfile? = when (result) {
-        is FreeTurnImport.Valid -> ServerProfile(Engine.FREETURN, link, decodedLabel(link)?.takeIf { it.isNotBlank() } ?: result.profile.displayName ?: result.profile.mode.label)
-        is FreeTurnImport.RelayDraft -> ServerProfile(Engine.FREETURN, link, decodedLabel(link)?.takeIf { it.isNotBlank() } ?: result.displayName ?: "FreeTurn Relay · требуется настройка")
+        is FreeTurnImport.Valid -> ServerProfile(Engine.FREETURN, link, uriProfileName(link) ?: result.profile.displayName.orEmpty())
+        is FreeTurnImport.RelayDraft -> ServerProfile(Engine.FREETURN, link, uriProfileName(link) ?: result.displayName.orEmpty())
         is FreeTurnImport.Invalid -> null
     }
 
@@ -105,19 +103,11 @@ object LinkParser {
             link.contains("[Peer]", ignoreCase = true)
     }
 
-    private fun extractLabel(link: String, engine: Engine): String {
-        val fragmentIndex = link.indexOf('#')
-        if (fragmentIndex != -1 && fragmentIndex < link.length - 1) {
-            val raw = link.substring(fragmentIndex + 1)
-            return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
-        }
-        return "${engine.name} · ${UUID.randomUUID().toString().take(4)}"
-    }
-
-    private fun decodedLabel(link: String): String? = link.substringAfter('#', "")
-        .takeIf { it.isNotEmpty() }
-        ?.let { runCatching { decodeUriComponent(it) }.getOrNull() }
-
+    private val namedSchemes = setOf("tt", "wg", "amnezia", "freeturn")
     private val unsupported = setOf("vmess", "trojan", "ss", "ssr", "hysteria", "tuic")
     private val uriSeparator = Regex(",\\s*(?=[A-Za-z][A-Za-z0-9+.-]*://)")
 }
+
+internal fun uriProfileName(link: String): String? = link.substringAfter('#', "")
+    .let { raw -> runCatching { decodeUriComponent(raw) }.getOrDefault(raw) }
+    .takeIf(String::isNotBlank)

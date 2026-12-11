@@ -11,7 +11,9 @@ import androidx.lifecycle.lifecycleScope
 import com.onetapvpn.profiles.CatalogProfile
 import com.onetapvpn.ui.OneTapTheme
 import com.onetapvpn.ui.ServerPickerContent
+import com.onetapvpn.ui.ServerPickerEntry
 import com.onetapvpn.ui.catalogDisplayName
+import com.onetapvpn.ui.freeTurnModeLabel
 import com.onetapvpn.ui.ProcessProfileCatalog
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -39,7 +41,9 @@ class ServerPickerActivity : ComponentActivity() {
         setContent {
             OneTapTheme {
                 ServerPickerContent(
-                    profiles = displayedEntries.value?.map { it.id to catalogDisplayName(it, catalog.profiles) },
+                    profiles = displayedEntries.value?.map {
+                        ServerPickerEntry(it.id, catalogDisplayName(it, catalog.profiles), freeTurnModeLabel(it))
+                    },
                     activeId = state.catalogId,
                     onDismiss = ::finish,
                     onSelect = { id ->

@@ -13,9 +13,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import java.util.UUID
 
+internal data class ServerPickerEntry(val id: UUID, val name: String, val mode: String?)
+
 @Composable
 internal fun ServerPickerContent(
-    profiles: List<Pair<UUID, String>>?,
+    profiles: List<ServerPickerEntry>?,
     activeId: UUID?,
     onDismiss: () -> Unit,
     onSelect: (UUID) -> Unit
@@ -41,7 +43,7 @@ internal fun ServerPickerContent(
                 profiles.isEmpty() -> item {
                     Text("Доступных профилей нет", color = colors.onSurfaceVariant)
                 }
-                else -> items(profiles, key = { it.first }) { (id, name) ->
+                else -> items(profiles, key = { it.id }) { (id, name, mode) ->
                     val active = id == activeId
                     Surface(
                         onClick = { onSelect(id) },
@@ -58,6 +60,10 @@ internal fun ServerPickerContent(
                             StatusDot(if (active) StatusGreen else colors.outline)
                             Column {
                                 Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                mode?.takeUnless { it == name }?.let {
+                                    Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                                 if (active) Text("Активен", color = StatusGreen, style = MaterialTheme.typography.labelMedium)
                             }
                         }

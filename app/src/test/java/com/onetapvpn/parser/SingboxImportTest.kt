@@ -146,16 +146,24 @@ class SingboxImportTest {
         val urlSafe = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         for (body in listOf(bytes, wrapped.toByteArray(), urlSafe.toByteArray())) {
             val report = decodeSubscription(body)
-            assertEquals(listOf("Mihomo · VLESS 1", "Mihomo · Hysteria2 2", "Three++"), report.profiles.map { it.label })
+            assertEquals(listOf("One +", "Two", "Three++"), report.profiles.map { it.label })
             assertEquals(1, report.unrecognized)
             assertEquals(1, report.mihomoRejected)
             assertTrue(report.profiles[1].rawLink.contains("hq"))
         }
         val file = LinkParser.parseWithReport("tt://synthetic,$hysteria,$mihomoVless")
-        assertEquals(listOf("Mihomo · Hysteria2 2", "Mihomo · VLESS 3"), file.profiles.drop(1).map { it.label })
+        assertEquals(listOf("Two", "One +"), file.profiles.drop(1).map { it.label })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription(byteArrayOf(0xff.toByte())) })
         assertEquals(SubscriptionError.INVALID_BODY, failure { decodeSubscription("!!".toByteArray()) })
         assertEquals(SubscriptionError.TOO_LARGE, failure { decodeSubscription(bytes, limit = bytes.size - 1) })
+    }
+
+    @Test fun uriFragmentsKeepFlagsParenthesesAndLiteralPunctuation() {
+        val input = "${mihomoVless.substringBefore('#')}#🇫🇮 Финляндия-Xray_in (Дом)\n" +
+            "${hysteria.substringBefore('#')}#%F0%9F%87%AB%F0%9F%87%B7%20Франция-Hysteria2%20%28Ночь%29\n" +
+            "tt://synthetic#🇫🇮 Хельсинки, A+B (Резерв)"
+        assertEquals(listOf("🇫🇮 Финляндия-Xray_in (Дом)", "🇫🇷 Франция-Hysteria2 (Ночь)", "🇫🇮 Хельсинки, A+B (Резерв)"),
+            decodeSubscription(Base64.getEncoder().encode(input.toByteArray())).profiles.map { it.label })
     }
 
     @Test fun limitUsesActualBytesAfterDecompression() {
@@ -219,7 +227,7 @@ class SingboxImportTest {
             }
             val importer = SubscriptionImporter()
             val report = importer.load("http://127.0.0.1:${server.localPort}/test?token=synthetic", true)
-            assertEquals("Mihomo · VLESS 1", report.profiles.single().label)
+            assertEquals("One +", report.profiles.single().label)
             response.join()
         }
     }

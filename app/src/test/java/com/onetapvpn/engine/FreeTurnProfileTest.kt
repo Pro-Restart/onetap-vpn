@@ -190,8 +190,8 @@ class FreeTurnProfileTest {
         val report = LinkParser.parseWithReport(content)
         assertEquals(listOf(Engine.TRUSTTUNNEL, Engine.FREETURN, Engine.FREETURN, Engine.MIHOMO), report.profiles.map { it.engine })
         assertEquals(listOf(FreeTurnImportError.FORMAT, FreeTurnImportError.MISSING), report.freeTurnErrors)
-        assertEquals("FreeTurn Direct", report.profiles[1].label)
-        assertEquals("FreeTurn Relay · требуется настройка", report.profiles[2].label)
+        assertEquals("", report.profiles[1].label)
+        assertEquals("", report.profiles[2].label)
         assertNotNull(LinkParser.detect(relay))
     }
 

@@ -49,15 +49,17 @@ internal object MihomoProfiles {
 
     fun fromLink(link: String, firstIndex: Int = 1): List<ServerProfile> = runCatching {
         require(link.length <= MAX_INPUT_BYTES)
-        val raw = when (scheme(link)) {
-            "mieru" -> if ('@' in link.substringAfter("://")) simpleMieru(URI(link)) else MieruShare.decode(link)
-            "mierus" -> simpleMieru(URI(link))
-            "vless" -> listOf(vless(URI(link)))
-            "hysteria2", "hy2" -> listOf(hysteria(URI(link)))
+        val endpoint = link.substringBefore('#')
+        val name = uriProfileName(link)
+        val raw = when (scheme(endpoint)) {
+            "mieru" -> if ('@' in endpoint.substringAfter("://")) simpleMieru(URI(endpoint)) else MieruShare.decode(endpoint)
+            "mierus" -> simpleMieru(URI(endpoint))
+            "vless" -> listOf(vless(URI(endpoint)))
+            "hysteria2", "hy2" -> listOf(hysteria(URI(endpoint)))
             else -> emptyList()
         }
         raw.mapNotNull { runCatching { sanitize(it) }.getOrNull() }
-            .mapIndexed { index, proxy -> profile(proxy, firstIndex + index) }
+            .mapIndexed { index, proxy -> profile(proxy, firstIndex + index, name) }
     }.getOrDefault(emptyList())
 
     fun config(payload: String, sites: SiteBypassSettings = SiteBypassSettings(),
@@ -101,7 +103,7 @@ internal object MihomoProfiles {
     }
 
     private fun profile(proxy: Map<String, Any>, index: Int, name: String? = null): ServerProfile {
-        val label = name ?: "Mihomo · ${proxyNames.getValue(proxy.getValue("type") as String)} $index"
+        val label = name ?: "Сервер $index"
         return ServerProfile(Engine.MIHOMO, dump(proxy), label)
     }
 

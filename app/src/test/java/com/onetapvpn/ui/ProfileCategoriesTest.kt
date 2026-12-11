@@ -33,10 +33,21 @@ class ProfileCategoriesTest {
         assertEquals(ProfileCategory.WIREGUARD, profileCategory(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
         assertTrue(ProfileCategory.WIREGUARD.description.contains("Вход в VK не нужен"))
         assertTrue(ProfileCategory.BYPASS.description.contains("звонок VK"))
-        assertEquals("WireGuard · Самый быстрый", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
-        assertEquals("Обход белых", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.RELAY)))
+        assertEquals("Sample", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
+        assertEquals("Sample", catalogDisplayName(entry.copy(freeTurnMode = FreeTurnMode.RELAY)))
+        assertEquals("WireGuard · Самый быстрый", freeTurnModeLabel(entry.copy(freeTurnMode = FreeTurnMode.DIRECT)))
+        assertEquals("Обход белых", freeTurnModeLabel(entry.copy(freeTurnMode = FreeTurnMode.RELAY)))
         assertEquals("Обход белых", ProfileCategory.BYPASS.title)
         assertTrue(ProfileCategory.BYPASS.description.contains("белых списков"))
+    }
+
+    @Test fun unnamedProfilesUseTheirCatalogPosition() {
+        val first = CatalogProfile(UUID.randomUUID(), ServerProfile(Engine.MIHOMO, "", "🇫🇷 Франция-Hysteria2"))
+        val second = CatalogProfile(UUID.randomUUID(), ServerProfile(Engine.MIHOMO, "", "adc9"))
+        val third = CatalogProfile(UUID.randomUUID(), ServerProfile(Engine.MIHOMO, "", ""))
+        val profiles = listOf(first, second, third)
+        assertEquals(listOf("🇫🇷 Франция-Hysteria2", "Сервер 2", "Сервер 3"),
+            profiles.map { catalogDisplayName(it, profiles) })
     }
 
     @Test fun trustTunnelTechnicalNamesBecomeReadableAndExplicitNamesStayIntact() {

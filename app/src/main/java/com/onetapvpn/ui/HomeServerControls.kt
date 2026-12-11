@@ -52,7 +52,7 @@ internal fun SelectedServerCard(
                 if (entry != null) Text("⌄", style = MaterialTheme.typography.titleLarge, color = colors.primary)
             }
             if (entry != null) {
-                ServerCardDetails(category, latency, onHelp)
+                ServerCardDetails(category, freeTurnModeLabel(entry), latency, onHelp)
             }
         }
     }
@@ -60,9 +60,9 @@ internal fun SelectedServerCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ServerCardDetails(category: ProfileCategory?, latency: LatencyResult?, onHelp: () -> Unit) {
+private fun ServerCardDetails(category: ProfileCategory?, mode: String?, latency: LatencyResult?, onHelp: () -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        category?.let { ProtocolBadge(it, onClick = onHelp) }
+        category?.let { ProtocolBadge(it, onClick = onHelp, title = mode ?: it.title) }
         Box(Modifier.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) { LatencyLabel(latency) }
     }
 }
@@ -123,7 +123,10 @@ internal fun ServerSelectionSheet(
                                 LatencyLabel(latencies[entry.id], maxLines = 1)
                             }
                         }
-                        ProtocolBadge(category, onClick = { help = category }, modifier = Modifier.widthIn(max = 160.dp))
+                        val mode = freeTurnModeLabel(entry)
+                        ProtocolBadge(category, onClick = { help = category },
+                            modifier = Modifier.widthIn(max = if (mode == FAST_WIREGUARD_LABEL) 200.dp else 160.dp),
+                            title = mode ?: category.title)
                     }
                 }
             }
@@ -133,12 +136,17 @@ internal fun ServerSelectionSheet(
 }
 
 @Composable
-private fun ProtocolBadge(category: ProfileCategory, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun ProtocolBadge(
+    category: ProfileCategory,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String = category.title
+) {
     val accent = protocolColor(category)
     AssistChip(
         onClick = onClick,
         modifier = modifier,
-        label = { Text(category.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        label = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         trailingIcon = { Text("ⓘ", color = accent) },
         colors = AssistChipDefaults.assistChipColors(labelColor = accent, containerColor = accent.copy(alpha = 0.08f))
     )
