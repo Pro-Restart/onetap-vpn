@@ -90,14 +90,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-        if: steps.candidate.outputs.tag != ''
       - name: Build and verify isolated Mihomo bindings
         if: steps.candidate.outputs.tag != ''
         env:
           FREETURN_AAR: ${{ steps.candidate.outputs.aar }}
         run: |
-          sdkmanager "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdkmanager" --licenses)
+          "$sdkmanager" "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
           python3 mihomo-bridge/scripts/verify-aar.py app/libs/mihomo.aar "$FREETURN_AAR"

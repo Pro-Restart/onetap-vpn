@@ -25,10 +25,11 @@ jobs:
         with:
           go-version: '1.26.11'
           cache-dependency-path: mihomo-bridge/go.sum
-      - uses: android-actions/setup-android@v3
       - name: Build bundled Mihomo bridge
         run: |
-          sdkmanager "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdkmanager" --licenses)
+          "$sdkmanager" "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
 
