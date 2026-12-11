@@ -24,7 +24,7 @@ with ZipFile(sys.argv[1]) as mihomo, ZipFile(sys.argv[2]) as freeturn:
         "com/onetapvpn/mihomo/mihomo/" + name + ".class" for name in ("Mihomo", "PlatformBridge")
     )
     expected_libraries = {
-        f"jni/{abi}/libmihomo_gojni.so" for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")
+        f"jni/{abi}/libmihomo_gojni.so" for abi in ("arm64-v8a", "armeabi-v7a")
     }
     if not required_classes <= classes or any(name.startswith("go/") for name in classes):
         raise SystemExit("Mihomo AAR has missing bindings or an unisolated Java runtime")

@@ -99,6 +99,7 @@ android {
         applicationId = "com.onetapvpn"
         minSdk = 26
         targetSdk = 34
+        resourceConfigurations += listOf("ru", "en")
         versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("1000000").get().toInt()
         versionName = providers.gradleProperty("onetapReleaseVersion").orElse("1.0.0").get()
     }
@@ -112,14 +113,24 @@ android {
         }
     }
 
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
     packaging {
-        jniLibs { useLegacyPackaging = false }
+        jniLibs { useLegacyPackaging = true }
     }
 
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("release")
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

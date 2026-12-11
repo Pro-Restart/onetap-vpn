@@ -76,17 +76,20 @@ jobs:
           bash ./gradlew testDebugUnitTest assembleRelease "-PonetapReleaseVersion=$version" "-PonetapReleaseVersionCode=$code"
       - name: Verify signature and packaging
         run: |
-          apk=app/build/outputs/apk/release/app-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
-          cp "$apk" "OneTapVPN-$RELEASE_TAG.apk"
+          for abi in arm64-v8a armeabi-v7a; do
+            apk="app/build/outputs/apk/release/app-$abi-release.apk"
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          done
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "OneTapVPN-$RELEASE_TAG.apk"
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk"
       - name: Publish APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          apk="OneTapVPN-$RELEASE_TAG.apk"
+          apks=("OneTapVPN-$RELEASE_TAG.apk" "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk")
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$apk" --clobber
+            gh release upload "$RELEASE_TAG" "${apks[@]}" --clobber
           else
-            gh release create "$RELEASE_TAG" "$apk" --verify-tag --generate-notes
+            gh release create "$RELEASE_TAG" "${apks[@]}" --verify-tag --generate-notes
           fi

@@ -53,9 +53,9 @@ jobs:
       - name: Verify isolation against FreeTurn
         run: |
           curl --fail --silent --show-error --location --retry 2 \
-            https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.2.1/freeturn.aar \
+            https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v5.1.0/freeturn.aar \
             -o "$RUNNER_TEMP/freeturn.aar"
-          printf '%s  %s\n' 00664779fb72bf1015e8675db7c074354a93c04919a93a7643129c47d68df02c "$RUNNER_TEMP/freeturn.aar" | sha256sum --check
+          printf '%s  %s\n' 35a1949381ba1625ab2c59e77515deeb7512e96c1de7b558073d4b5ff2513bcf "$RUNNER_TEMP/freeturn.aar" | sha256sum --check
           python3 scripts/verify-aar.py "$RUNNER_TEMP/mihomo/mihomo.aar" "$RUNNER_TEMP/freeturn.aar"
           cd "$RUNNER_TEMP/mihomo"
           sha256sum mihomo.aar > mihomo.aar.sha256

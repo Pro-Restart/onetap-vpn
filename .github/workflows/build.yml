@@ -8,6 +8,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      GOTOOLCHAIN: local
+      GOFLAGS: '-p=2'
     steps:
       - uses: actions/checkout@v4
 
@@ -17,19 +21,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-go@v5
         with:
-          gradle-version: '8.9'
+          go-version: '1.26.11'
+          cache-dependency-path: mihomo-bridge/go.sum
+      - uses: android-actions/setup-android@v3
+      - name: Build bundled Mihomo bridge
+        run: |
+          sdkmanager "platforms;android-35" "ndk;$ANDROID_NDK_VERSION"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
 
       - name: Build debug APK
         env:
           GPR_USER: ${{ secrets.GPR_USER }}
           GPR_KEY: ${{ secrets.GPR_KEY }}
-        run: gradle assembleDebug
+        run: bash ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: OneTapVPN-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+            app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
+          if-no-files-found: error

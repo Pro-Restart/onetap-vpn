@@ -27,7 +27,7 @@ export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
 go install -mod=readonly golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 
 mkdir -p "$(dirname "$output")"
-gomobile bind -target=android/arm64,android/arm,android/amd64 -androidapi=24 \
-    -javapkg=com.onetapvpn.mihomo -tags=cmfa,with_gvisor -trimpath \
+gomobile bind -target=android/arm64,android/arm -androidapi=24 \
+    -javapkg=com.onetapvpn.mihomo -tags=cmfa,with_gvisor -trimpath -ldflags="-s -w" \
     -o "$staging/mihomo.aar" .
 install -m 0644 "$staging/mihomo.aar" "$output"
