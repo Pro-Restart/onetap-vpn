@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Генератор .otvpn · OneTap VPN</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101413; color: #e8f2ef; }
+    main { max-width: 680px; margin: 3rem auto; padding: 0 1.25rem; }
+    label { display: block; margin: 1.25rem 0 .45rem; font-weight: 600; }
+    textarea, input { box-sizing: border-box; width: 100%; padding: .8rem; color: inherit; background: #161e1c; border: 1px solid #536963; border-radius: .65rem; }
+    textarea { min-height: 12rem; resize: vertical; }
+    input, button { font: inherit; }
+    small, p { color: #baccc6; }
+    button { margin-top: 1.25rem; border: 0; border-radius: .65rem; padding: .75rem 1rem; color: #082119; background: #83e3c2; cursor: pointer; font-weight: 700; }
+    button:disabled { opacity: .55; cursor: wait; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Генератор .otvpn</h1>
+  <label for="content">Ссылки, URL подписок или Clash YAML</label>
+  <textarea id="content" spellcheck="false" autocomplete="off"></textarea>
+  <label for="password">Пароль (необязательно)</label>
+  <input id="password" type="password" maxlength="256" autocomplete="new-password" aria-describedby="hint">
+  <p id="hint">Для конфиденциальных профилей задайте пароль. Файлы с общим ключом открываются без пароля.</p>
+  <button id="build" type="button">Скачать config.otvpn</button>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+  const maxBytes = 1024 * 1024;
+  const appKey = "OneTapVPN OTVPN1 public bundle key";
+  const iterations = 600000;
+  const utf8 = new TextEncoder();
+
+  async function buildBundle(content, password) {
+    if (!content.trim()) throw new Error("Добавьте содержимое файла.");
+    if (password.length > 256) throw new Error("Пароль слишком длинный.");
+    const text = utf8.encode(content);
+    if (text.length > maxBytes) throw new Error("Размер входных данных превышает 1 МиБ.");
+    if (!globalThis.crypto?.subtle || typeof CompressionStream === "undefined")
+      throw new Error("Для генерации откройте файл в современном браузере с Web Crypto и GZIP.");
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const header = new Uint8Array(35);
+    header.set(utf8.encode("OTVPN1"));
+    header[6] = password ? 1 : 0;
+    header.set(salt, 7);
+    header.set(nonce, 23);
+    const passphrase = await crypto.subtle.importKey("raw", utf8.encode(password || appKey), "PBKDF2", false, ["deriveKey"]);
+    const key = await crypto.subtle.deriveKey(
+      {name: "PBKDF2", salt, iterations, hash: "SHA-256"},
+      passphrase, {name: "AES-GCM", length: 256}, false, ["encrypt"]
+    );
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+    const compressed = await new Response(stream).arrayBuffer();
+    const ciphertext = await crypto.subtle.encrypt(
+      {name: "AES-GCM", iv: nonce, additionalData: header, tagLength: 128}, key, compressed
+    );
+    const bundle = new Blob([header, ciphertext], {type: "application/octet-stream"});
+    if (bundle.size > maxBytes) throw new Error("Размер файла .otvpn превышает 1 МиБ.");
+    return bundle;
+  }
+
+  const build = document.getElementById("build");
+  const status = document.getElementById("status");
+  build.addEventListener("click", async () => {
+    build.disabled = true;
+    status.textContent = "Шифрование…";
+    try {
+      const password = document.getElementById("password");
+      const bundle = await buildBundle(document.getElementById("content").value, password.value);
+      password.value = "";
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(bundle);
+      link.download = "config.otvpn";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      status.textContent = "Файл готов.";
+    } catch (error) {
+      status.textContent = error instanceof Error && error.constructor === Error
+        ? error.message : "Не удалось создать файл .otvpn.";
+    } finally {
+      build.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

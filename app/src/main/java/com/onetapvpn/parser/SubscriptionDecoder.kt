@@ -12,7 +12,11 @@ internal enum class SubscriptionError(val message: String) {
     NETWORK("Не удалось загрузить подписку"),
     TIMEOUT("Время загрузки подписки истекло"),
     TOO_LARGE("Размер подписки превышает 1 МиБ"),
-    INVALID_BODY("Ожидается список URI в UTF-8 или Base64")
+    INVALID_BODY("Ожидается список URI в UTF-8 или Base64"),
+    BUNDLE_INVALID("Файл .otvpn повреждён или имеет неподдерживаемый формат"),
+    BUNDLE_PASSWORD_REQUIRED("Для этого файла .otvpn нужен пароль"),
+    BUNDLE_AUTH_FAILED("Неверный пароль или файл .otvpn повреждён"),
+    IMPORT_CANCELLED("Импорт файла отменён")
 }
 
 internal class SubscriptionFailure(val reason: SubscriptionError) : Exception(reason.message)

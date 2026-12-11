@@ -7,7 +7,6 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.LinkParser
-import com.onetapvpn.parser.SubscriptionError
 import com.onetapvpn.parser.SubscriptionFailure
 import com.onetapvpn.parser.SubscriptionImporter
 import com.onetapvpn.profiles.AndroidProfileCatalogStore
@@ -139,18 +138,32 @@ internal class ConnectionScreenState(
         }
     }
 
-    fun import(httpConfirmed: Boolean = false, onHttpConfirmation: (() -> Unit)? = null, open: () -> InputStream?) {
+    fun import(
+        bundleFile: () -> Boolean = { false },
+        requestPassword: (suspend (Boolean) -> CharArray?)? = null,
+        confirmHttp: (suspend () -> Boolean)? = null,
+        open: () -> InputStream?
+    ) {
         // A file-picker result may arrive while a new process is restoring the catalog.
         if (loadingCatalog) {
-            storageOperations.trySend { import(httpConfirmed, onHttpConfirmation, open) }
+            storageOperations.trySend { import(bundleFile, requestPassword, confirmHttp, open) }
             return
         }
         if (!canChangeCatalog) return
-        runImport("Не удалось прочитать файл", subscription = false, onHttpConfirmation = onHttpConfirmation) {
+        runImport("Не удалось прочитать файл", subscription = false) {
             val stream = open() ?: throw IOException()
             val content = readProfileBytes(stream)
             coroutineContext.ensureActive()
-            subscriptionImporter.loadFile(content, httpConfirmed)
+            subscriptionImporter.loadFile(
+                content,
+                bundleFile = bundleFile(),
+                requestPassword = requestPassword?.let { ask ->
+                    { retry -> withContext(Dispatchers.Main.immediate) { ask(retry) } }
+                },
+                confirmHttp = confirmHttp?.let { ask ->
+                    { withContext(Dispatchers.Main.immediate) { ask() } }
+                }
+            )
         }
     }
 
@@ -176,7 +189,6 @@ internal class ConnectionScreenState(
     private fun runImport(
         failureMessage: String,
         subscription: Boolean,
-        onHttpConfirmation: (() -> Unit)? = null,
         read: suspend () -> LinkParser.ImportReport
     ) {
         cancelImport()
@@ -209,7 +221,6 @@ internal class ConnectionScreenState(
             } catch (failure: SubscriptionFailure) {
                 ensureActive()
                 message = failure.reason.message
-                if (failure.reason == SubscriptionError.HTTP_CONFIRMATION_REQUIRED) onHttpConfirmation?.invoke()
             } catch (_: ProfileFileTooLarge) {
                 ensureActive()
                 message = "Размер файла превышает 1 МиБ"

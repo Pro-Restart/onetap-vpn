@@ -96,4 +96,17 @@ app/src/main/java/com/onetapvpn/
 
 Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z или вручную для существующего тега. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет подпись и упаковку обоих APK, затем публикует в Releases `OneTapVPN-<tag>.apk` для ARM64 и `OneTapVPN-<tag>-armeabi-v7a.apk` для 32-битных ARM-устройств.
 
+Для локальной сборки `v1.0.1`, предназначенной для обновления опубликованного APK, передайте `-PonetapReleaseVersionCode=1000001`. GitHub Actions вычисляет этот код из тега автоматически.
+
 Чтобы установить следующий выпуск на телефоне, откройте «Меню → Обновления» и нажмите «Скачать и установить». Приложение подберёт APK, а Android запросит подтверждение установки и, при необходимости, разрешение на установку из этого источника.
+
+### Файлы конфигурации .otvpn
+
+На ПК откройте [локальный генератор](tools/bundle-builder.html) в браузере или установите зависимости CLI командой `python -m pip install -r tools/requirements.txt`. Бандл создаётся локально.
+
+```sh
+python tools/build_bundle.py profiles.txt --output config.otvpn
+python tools/build_bundle.py profiles.txt --password --output private.otvpn
+```
+
+Для импорта выберите «Загрузить файл» в приложении. Общий ключ позволяет открыть файл в один тап, а для защиты содержимого используйте пользовательский пароль. [Формат OTVPN1](tools/design.md).

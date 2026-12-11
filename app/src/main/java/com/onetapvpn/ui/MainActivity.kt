@@ -16,6 +16,7 @@ import android.os.Build
 import android.net.VpnService
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -47,6 +48,7 @@ import com.onetapvpn.update.AppUpdates
 import com.onetapvpn.update.ReleaseCheck
 import com.onetapvpn.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -84,7 +86,9 @@ class MainActivity : ComponentActivity() {
     private val updates by lazy { AppUpdates(applicationContext) }
 
     private class RelayDraftSelection(val entry: CatalogProfile, val draft: FreeTurnImport.RelayDraft)
-    private var confirmFileHttp by mutableStateOf<Uri?>(null)
+    private data class PasswordPrompt(val retry: Boolean, val answer: CompletableDeferred<CharArray?>)
+    private var passwordPrompt by mutableStateOf<PasswordPrompt?>(null)
+    private var confirmFileHttp by mutableStateOf<CompletableDeferred<Boolean>?>(null)
     private var vkAuth by mutableStateOf(false)
     private var relayDraft by mutableStateOf<RelayDraftSelection?>(null)
 
@@ -242,19 +246,23 @@ class MainActivity : ComponentActivity() {
                     if (showBypass) {
                         AppBypassSheet(installed, bypassSettings, bypass::update, onDismiss = { showBypass = false })
                     }
-                    confirmFileHttp?.let { uri ->
+                    passwordPrompt?.let { prompt ->
+                        BundlePasswordDialog(
+                            retry = prompt.retry,
+                            onCancel = { prompt.answer.complete(null) },
+                            onSubmit = { if (!prompt.answer.complete(it)) it.fill('\u0000') }
+                        )
+                    }
+                    confirmFileHttp?.let { answer ->
                         AlertDialog(
-                            onDismissRequest = { confirmFileHttp = null },
+                            onDismissRequest = { answer.complete(false) },
                             title = { Text("Загрузка подписок по HTTP") },
                             text = { Text("Файл содержит URL подписок с незашифрованным соединением.") },
                             confirmButton = {
-                                TextButton(onClick = {
-                                    confirmFileHttp = null
-                                    loadProfilesFrom(uri, httpConfirmed = true)
-                                }) { Text("Продолжить") }
+                                TextButton(onClick = { answer.complete(true) }) { Text("Продолжить") }
                             },
                             dismissButton = {
-                                TextButton(onClick = { confirmFileHttp = null }) { Text("Отмена") }
+                                TextButton(onClick = { answer.complete(false) }) { Text("Отмена") }
                             }
                         )
                     }
@@ -270,9 +278,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadProfilesFrom(uri: Uri, httpConfirmed: Boolean = false) {
+    private fun loadProfilesFrom(uri: Uri) {
         val resolver = applicationContext.contentResolver
-        screen.import(httpConfirmed, onHttpConfirmation = { confirmFileHttp = uri }) { resolver.openInputStream(uri) }
+        screen.import(
+            bundleFile = {
+                val name = runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                }.getOrNull() ?: uri.lastPathSegment
+                name?.endsWith(".otvpn", ignoreCase = true) == true
+            },
+            requestPassword = ::awaitBundlePassword,
+            confirmHttp = ::awaitHttpConsent
+        ) { resolver.openInputStream(uri) }
+    }
+
+    private suspend fun awaitBundlePassword(retry: Boolean): CharArray? {
+        if (isDestroyed) return null
+        val prompt = PasswordPrompt(retry, CompletableDeferred())
+        passwordPrompt = prompt
+        return try {
+            prompt.answer.await()
+        } finally {
+            if (passwordPrompt === prompt) passwordPrompt = null
+        }
+    }
+
+    private suspend fun awaitHttpConsent(): Boolean {
+        if (isDestroyed) return false
+        val answer = CompletableDeferred<Boolean>()
+        confirmFileHttp = answer
+        return try {
+            answer.await()
+        } finally {
+            if (confirmFileHttp === answer) confirmFileHttp = null
+        }
+    }
+
+    override fun onDestroy() {
+        passwordPrompt?.answer?.complete(null)
+        confirmFileHttp?.complete(false)
+        super.onDestroy()
     }
 
     private fun requestConnect() {
