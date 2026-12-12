@@ -3,3 +3,7 @@
 *.keystore
 *.p12
 keystore.properties
+tools/.env
+tools/extra-links.txt
+tools/__pycache__/
+*.otvpn

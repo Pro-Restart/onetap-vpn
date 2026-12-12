@@ -3,23 +3,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Генератор .otvpn · OneTap VPN</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101413; color: #e8f2ef; }
     main { max-width: 680px; margin: 3rem auto; padding: 0 1.25rem; }
     label { display: block; margin: 1.25rem 0 .45rem; font-weight: 600; }
-    textarea, input { box-sizing: border-box; width: 100%; padding: .8rem; color: inherit; background: #161e1c; border: 1px solid #536963; border-radius: .65rem; }
+    textarea, input, select { box-sizing: border-box; width: 100%; padding: .8rem; color: inherit; background: #161e1c; border: 1px solid #536963; border-radius: .65rem; }
     textarea { min-height: 12rem; resize: vertical; }
-    input, button { font: inherit; }
+    input, select, button { font: inherit; }
     small, p { color: #baccc6; }
     button { margin-top: 1.25rem; border: 0; border-radius: .65rem; padding: .75rem 1rem; color: #082119; background: #83e3c2; cursor: pointer; font-weight: 700; }
     button:disabled { opacity: .55; cursor: wait; }
+    section { margin: 1.5rem 0; padding: 1rem; border: 1px solid #334640; border-radius: .8rem; }
+    h2 { margin: 0; font-size: 1.2rem; }
   </style>
 </head>
 <body>
 <main>
   <h1>Генератор .otvpn</h1>
+  <section id="xui" hidden>
+    <h2>Генерация по пользователю из 3x-ui</h2>
+    <label for="admin-token">Токен администратора</label>
+    <input id="admin-token" type="password" maxlength="512" autocomplete="off">
+    <button id="load-clients" type="button">Загрузить пользователей</button>
+    <div id="client-chooser" hidden>
+      <label for="client-search">Поиск по имени пользователя</label>
+      <input id="client-search" type="search" autocomplete="off">
+      <label for="client">Пользователь</label>
+      <select id="client" size="5"></select>
+      <label for="client-password">Пароль бандла (необязательно)</label>
+      <input id="client-password" type="password" maxlength="256" autocomplete="new-password">
+      <button id="build-client" type="button" disabled>Сгенерировать и скачать .otvpn</button>
+    </div>
+    <p id="xui-status" role="status" aria-live="polite"></p>
+  </section>
   <label for="content">Ссылки, URL подписок или Clash YAML</label>
   <textarea id="content" spellcheck="false" autocomplete="off"></textarea>
   <label for="password">Пароль (необязательно)</label>
@@ -72,13 +90,7 @@
       const password = document.getElementById("password");
       const bundle = await buildBundle(document.getElementById("content").value, password.value);
       password.value = "";
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(bundle);
-      link.download = "config.otvpn";
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      downloadBundle(bundle, "config.otvpn");
       status.textContent = "Файл готов.";
     } catch (error) {
       status.textContent = error instanceof Error && error.constructor === Error
@@ -87,6 +99,110 @@
       build.disabled = false;
     }
   });
+
+  function downloadBundle(bundle, name) {
+    const url = URL.createObjectURL(bundle);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    const el = (id) => document.getElementById(id);
+    const api = new URL("api/", location.href);
+    const token = el("admin-token");
+    const loadClients = el("load-clients");
+    const chooser = el("client-chooser");
+    const search = el("client-search");
+    const select = el("client");
+    const buildClient = el("build-client");
+    const message = el("xui-status");
+    let clients = [];
+
+    async function request(endpoint, body) {
+      const headers = {Authorization: "Bearer " + token.value.trim()};
+      const options = {headers, credentials: "omit", cache: "no-store", redirect: "error"};
+      if (body !== undefined) {
+        headers["Content-Type"] = "application/json";
+        options.method = "POST";
+        options.body = JSON.stringify(body);
+      }
+      let response;
+      try {
+        response = await fetch(new URL(endpoint, api), options);
+      } catch {
+        throw new Error("Сервер генератора недоступен.");
+      }
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null);
+        throw new Error(detail?.error || "Не удалось выполнить запрос.");
+      }
+      return response;
+    }
+
+    function renderClients() {
+      const previous = select.value;
+      const query = search.value.trim().toLocaleLowerCase();
+      const results = clients.filter(({email}) => email.toLocaleLowerCase().includes(query));
+      select.replaceChildren(...results.map(({email}) => new Option(email, email)));
+      select.value = results.some(({email}) => email === previous) ? previous : "";
+      if (select.selectedIndex === -1 && results.length) select.selectedIndex = 0;
+      buildClient.disabled = !select.value;
+    }
+
+    async function refreshClients() {
+      loadClients.disabled = true;
+      chooser.hidden = true;
+      clients = [];
+      message.textContent = "Загрузка пользователей…";
+      try {
+        const response = await request("clients");
+        ({clients} = await response.json());
+        chooser.hidden = false;
+        search.value = "";
+        renderClients();
+        message.textContent = clients.length ? "Выберите пользователя." : "В панели нет включённых пользователей.";
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        loadClients.disabled = false;
+      }
+    }
+
+    async function generateClient() {
+      if (!select.value) return;
+      const password = el("client-password");
+      buildClient.disabled = true;
+      search.disabled = select.disabled = loadClients.disabled = true;
+      message.textContent = "Сборка файла…";
+      try {
+        const response = await request("build", {clientEmail: select.value, password: password.value});
+        const name = response.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+        downloadBundle(await response.blob(), name ? decodeURIComponent(name) : "config.otvpn");
+        password.value = "";
+        message.textContent = "Файл готов.";
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        search.disabled = select.disabled = loadClients.disabled = false;
+        buildClient.disabled = !select.value;
+      }
+    }
+
+    el("xui").hidden = false;
+    search.addEventListener("input", renderClients);
+    select.addEventListener("change", () => { buildClient.disabled = !select.value; });
+    loadClients.addEventListener("click", refreshClients);
+    token.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !loadClients.disabled) refreshClients();
+    });
+    buildClient.addEventListener("click", generateClient);
+    refreshClients();
+  }
 </script>
 </body>
 </html>
