@@ -9,6 +9,25 @@ on:
         description: Existing vX.Y.Z tag to build and publish
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag to build and publish
+        required: true
+        type: string
+    secrets:
+      RELEASE_KEYSTORE_BASE64:
+        required: true
+      RELEASE_STORE_PASSWORD:
+        required: true
+      RELEASE_KEY_ALIAS:
+        required: true
+      RELEASE_KEY_PASSWORD:
+        required: true
+      GPR_USER:
+        required: true
+      GPR_KEY:
+        required: true
 
 permissions:
   contents: write

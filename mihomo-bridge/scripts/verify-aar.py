@@ -30,6 +30,8 @@ with ZipFile(sys.argv[1]) as mihomo, ZipFile(sys.argv[2]) as freeturn:
         raise SystemExit("Mihomo AAR has missing bindings or an unisolated Java runtime")
     if libraries != expected_libraries:
         raise SystemExit("Mihomo AAR has unexpected JNI libraries or ABIs")
+    if not {"jni/arm64-v8a/libgojni.so", "jni/armeabi-v7a/libgojni.so"} <= other_libraries:
+        raise SystemExit("FreeTurn AAR is missing its JNI library for a supported ABI")
     if classes & other_classes or libraries & other_libraries:
         raise SystemExit("Mihomo and FreeTurn contain conflicting classes or JNI libraries")
 
