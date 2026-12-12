@@ -175,16 +175,13 @@ jobs:
               --out "$name" "$input"
             "$tools/apksigner" verify --verbose "$name"
             "$tools/zipalign" -c -P 16 -v 4 "$name"
-            # Installed apps through 1.0.6 look up only the original asset names.
-            cp -- "$name" "OneTapVPN-$RELEASE_TAG$suffix"
           done
 
       - name: Publish APKs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          apks=("Kyssnet-$RELEASE_TAG.apk" "Kyssnet-$RELEASE_TAG-armeabi-v7a.apk"
-                "OneTapVPN-$RELEASE_TAG.apk" "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk")
+          apks=("Kyssnet-$RELEASE_TAG.apk" "Kyssnet-$RELEASE_TAG-armeabi-v7a.apk")
           release=(--repo "$GITHUB_REPOSITORY")
           if ! draft=$(gh release view "$RELEASE_TAG" "${release[@]}" --json isDraft --jq .isDraft); then
             gh release create "$RELEASE_TAG" "${release[@]}" --verify-tag --draft \

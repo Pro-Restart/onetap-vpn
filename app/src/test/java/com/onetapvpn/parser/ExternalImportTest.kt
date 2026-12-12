@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExternalImportTest {
+    @Test fun parsesHttpsGatewayAndRejectsLookalikeRoutes() {
+        val link = "https://example.com/config.otvpn?token=a%2Bb&hint=x+y"
+        val query = "?url=" + URLEncoder.encode(link, "UTF-8")
+        val route = "https://bridge.geniigg.ru:8642/api_v3/keygen/open.html"
+        assertEquals(ExternalImport.Subscription(link), parseExternalImport(route + query))
+        for (wrong in listOf(route.replace(":8642", ""), route.replace("bridge.geniigg.ru", "example.com"),
+            route + "/other", route.replace("https://", "https://user@"))) {
+            assertNull(parseExternalImport(wrong + query))
+        }
+        assertNull(parseExternalImport(route + query + "&url=duplicate"))
+    }
+
     @Test fun parsesBothSchemesAndDecodesTheSubscriptionOnce() {
         val link = "https://example.com/sub/demo.otvpn?key=a%2Bb&hint=x+y"
         val encoded = URLEncoder.encode(link, "UTF-8")

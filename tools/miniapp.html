@@ -147,7 +147,8 @@
     el("denied").hidden = me.hasAccess;
     el("link").value = me.subscriptionUrl || "";
     el("openKyssnet").hidden = !me.subscriptionUrl;
-    if (me.subscriptionUrl) el("openKyssnet").href = "kyssnet://import?url=" + encodeURIComponent(me.subscriptionUrl);
+    if (me.subscriptionUrl) el("openKyssnet").href =
+      location.origin + "/api_v3/keygen/open.html?url=" + encodeURIComponent(me.subscriptionUrl);
     else el("openKyssnet").removeAttribute("href");
     el("contact").hidden = !me.contactUrl;
     tab(false);
@@ -223,6 +224,10 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   });
   el("android").onclick = () => tg.openLink(me.androidUrl);
+  el("openKyssnet").onclick = (event) => {
+    event.preventDefault();
+    if (me?.subscriptionUrl) tg.openLink(el("openKyssnet").href);
+  };
   el("contact").onclick = () => {
     if (me.contactUrl.startsWith("https://t.me/")) tg.openTelegramLink(me.contactUrl);
     else location.href = me.contactUrl;

@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.onetapvpn",
+      "sha256_cert_fingerprints": [
+        "21:CC:9C:85:C2:25:7F:F3:8F:11:0C:CA:A7:5D:7A:9D:C9:79:D3:39:85:8B:36:B0:00:ED:8B:A9:B0:9A:D7:77"
+      ]
+    }
+  }
+]
