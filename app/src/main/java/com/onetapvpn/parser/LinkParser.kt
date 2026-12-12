@@ -9,7 +9,8 @@ object LinkParser {
         val profiles: List<ServerProfile>,
         val freeTurnErrors: List<FreeTurnImportError>,
         val unrecognized: Int,
-        val mihomoRejected: Int = 0
+        val mihomoRejected: Int = 0,
+        val sourceUrl: String? = null
     )
 
     fun parse(content: String): List<ServerProfile> = parseWithReport(content).profiles

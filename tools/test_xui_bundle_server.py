@@ -22,7 +22,7 @@ from remote_nodes import (
     NodeError, NodeSync, RemoteNode, describe_freeturn_link, freeturn_name, load_remote_nodes, parse_freeturn_reply,
 )
 from trusttunnel_credentials import update_credentials, valid_client_name
-from xui_bundle_server import Config, XuiPanel, active_accounts, client_list, handler_for, personal_links
+from xui_bundle_server import Config, XuiPanel, active_accounts, client_list, handler_for, personal_links, subscription_token
 
 
 EMAIL = "alice@example.test"
@@ -131,6 +131,7 @@ class BundleServerTest(unittest.TestCase):
                 denied.exception.close()
                 with urlopen(Request(f"{api}/api/clients", headers=auth)) as response:
                     listing = json.load(response)["clients"]
+                    self.assertEqual(listing[0].pop("subscriptionToken"), subscription_token(config.token, EMAIL))
                     self.assertEqual(listing, client_list([VLESS, HYSTERIA]))
                     self.assertEqual(len(listing[0]["inbounds"]), 2)
                     self.assertNotIn(UUID, json.dumps(listing))
@@ -147,6 +148,38 @@ class BundleServerTest(unittest.TestCase):
                     self.assertEqual(cleartext(bundle, password).splitlines(),
                                      personal_links([VLESS, HYSTERIA], EMAIL, config.host)
                                      + ["tt://synthetic#Extra", "https://example.com/sub"])
+
+    def test_personal_subscription_token_and_live_encrypted_download(self):
+        self.assertEqual(subscription_token(bytes([0x0B]) * 20, "Hi There"),
+                         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        key = b"test-admin-token"
+        token = subscription_token(key, EMAIL)
+        self.assertNotEqual(token, subscription_token(b"rotated-admin-token", EMAIL))
+        self.assertNotEqual(token, subscription_token(key, "bob@example.test"))
+        inbounds = [VLESS]
+        panel = SimpleNamespace(inbounds=lambda: inbounds[:])
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, key)
+        with running(handler_for(config, panel)) as api:
+            url = f"{api}/sub/{token}.otvpn"
+            for entries in ([VLESS], [HYSTERIA, VLESS]):
+                inbounds[:] = entries
+                with urlopen(url) as response:
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertEqual(response.headers["Content-Type"], "application/octet-stream")
+                    self.assertNotIn(EMAIL, response.headers["Content-Disposition"])
+                    bundle = response.read()
+                self.assertEqual(bundle[:7], b"OTVPN1\0")
+                self.assertEqual(cleartext(bundle).splitlines(), personal_links(entries, EMAIL, config.host))
+            for invalid in ("0" * 64, "invalid", subscription_token(key, "disabled@example.test")):
+                with self.assertRaises(HTTPError) as denied:
+                    urlopen(f"{api}/sub/{invalid}.otvpn")
+                with denied.exception as response:
+                    self.assertEqual(response.code, 404)
+            inbounds.clear()
+            with self.assertRaises(HTTPError) as revoked:
+                urlopen(url)
+            with revoked.exception as response:
+                self.assertEqual(response.code, 404)
 
     def test_panel_preserves_prefix_csrf_and_session_cookie(self):
         seen = []

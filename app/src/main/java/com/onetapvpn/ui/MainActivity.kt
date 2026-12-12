@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.net.VpnService
@@ -42,6 +43,8 @@ import com.onetapvpn.model.Engine
 import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.FreeTurnImport
 import com.onetapvpn.parser.FreeTurnMode
+import com.onetapvpn.parser.FreeTurnLinkParser
+import com.onetapvpn.parser.isSubscriptionUrl
 import com.onetapvpn.profiles.CatalogProfile
 import com.onetapvpn.update.AppUpdateJob
 import com.onetapvpn.update.AppUpdates
@@ -220,6 +223,10 @@ class MainActivity : ComponentActivity() {
                         bypassCount = bypassCount,
                         onOpenBypass = { showBypass = true },
                         onPickFile = { filePicker.launch("*/*") },
+                        onPasteSubscription = ::pasteSubscription,
+                        onRefreshSubscription = {
+                            screen.refreshSubscription(::awaitBundlePassword, ::awaitHttpConsent)
+                        },
                         onCancelSubscription = if (screen.loadingSubscription) screen::cancelSubscription else null,
                         onSelectProfile = { id ->
                             val previous = screen.selected?.id
@@ -257,7 +264,7 @@ class MainActivity : ComponentActivity() {
                         AlertDialog(
                             onDismissRequest = { answer.complete(false) },
                             title = { Text("Загрузка подписок по HTTP") },
-                            text = { Text("Файл содержит URL подписок с незашифрованным соединением.") },
+                            text = { Text("Для загрузки подписки требуется незашифрованное HTTP-соединение.") },
                             confirmButton = {
                                 TextButton(onClick = { answer.complete(true) }) { Text("Продолжить") }
                             },
@@ -276,6 +283,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun pasteSubscription() {
+        val url = getSystemService(ClipboardManager::class.java)?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+        if (!isSubscriptionUrl(url) || FreeTurnLinkParser.isBareCall(url)) {
+            screen.message = "Скопируйте ссылку подписки с HTTP или HTTPS и нажмите «Вставить»"
+            return
+        }
+        screen.importSubscription(url, requestPassword = ::awaitBundlePassword, confirmHttp = ::awaitHttpConsent)
     }
 
     private fun loadProfilesFrom(uri: Uri) {
@@ -385,7 +403,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MainScreen(
     hasUpdate: Boolean,
@@ -400,6 +418,8 @@ private fun MainScreen(
     bypassCount: Int,
     onOpenBypass: () -> Unit,
     onPickFile: () -> Unit,
+    onPasteSubscription: () -> Unit,
+    onRefreshSubscription: () -> Unit,
     onCancelSubscription: (() -> Unit)?,
     onSelectProfile: (UUID) -> Unit,
     onClearCatalog: (() -> Unit)?,
@@ -430,7 +450,6 @@ private fun MainScreen(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 actions = {
-                    TextButton(onClick = onPickFile, enabled = canChangeCatalog) { Text("Загрузить файл") }
                     FilledTonalButton(
                         onClick = onOpenBypass,
                         contentPadding = PaddingValues(horizontal = 8.dp)
@@ -482,6 +501,17 @@ private fun MainScreen(
                 )
             }
             val server: @Composable () -> Unit = {
+                FlowRow(Modifier.fillMaxWidth()) {
+                    TextButton(onClick = onPasteSubscription, enabled = canChangeCatalog && onCancelSubscription == null) {
+                        Text("Вставить")
+                    }
+                    TextButton(onClick = onPickFile, enabled = canChangeCatalog) { Text("Загрузить файл") }
+                    TextButton(
+                        onClick = onRefreshSubscription,
+                        enabled = canChangeCatalog && onCancelSubscription == null,
+                        modifier = Modifier.semantics { contentDescription = "Обновить подписку" }
+                    ) { Text("↻ Обновить") }
+                }
                 val catalogMessage = if (loadingCatalog) "Загрузка сохранённых профилей…" else statusMessage
                 if (catalogMessage.isNotBlank()) {
                     Text(catalogMessage, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)

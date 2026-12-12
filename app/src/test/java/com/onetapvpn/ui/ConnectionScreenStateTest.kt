@@ -5,9 +5,11 @@ import com.onetapvpn.model.ServerProfile
 import com.onetapvpn.parser.SubscriptionExchange
 import com.onetapvpn.parser.SubscriptionImporter
 import com.onetapvpn.parser.SubscriptionTransport
+import com.onetapvpn.parser.encrypt
 import com.onetapvpn.profiles.CatalogError
 import com.onetapvpn.profiles.CatalogResult
 import com.onetapvpn.profiles.ProfileCatalog
+import com.onetapvpn.profiles.ProfileCatalogCodec
 import com.onetapvpn.profiles.ProfileCatalogStore
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -258,6 +260,54 @@ class ConnectionScreenStateTest {
         runCurrent()
         assertEquals(state.profiles, reopened.profiles)
         assertEquals(state.selected, reopened.selected)
+    }
+
+    @Test fun refreshesEncryptedSubscriptionAfterReloadAndPreservesSelectedProfile() = runTest {
+        val url = "https://example.com/sub/synthetic.otvpn"
+        val original = encrypt("tt://first#First\ntt://second#Keep\n".toByteArray())
+        val updated = encrypt("tt://new#New\ntt://rotated#Keep\ntt://first#First\n".toByteArray())
+        val replies = ArrayDeque(listOf(original, updated, "corrupt".toByteArray()))
+        var requests = 0
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            assertEquals(url, uri.toString())
+            requests++
+            SubscriptionExchange.Body(replies.removeFirst())
+        })
+        val io = StandardTestDispatcher(testScheduler)
+        val store = FakeCatalogStore()
+        val state = ConnectionScreenState(backgroundScope, store, io, importer)
+        runCurrent()
+        state.importSubscription(url)
+        runCurrent()
+        val firstId = state.profiles.first().id
+        val selected = state.profiles.last().id
+        state.select(selected)
+        runCurrent()
+
+        val snapshot = ProfileCatalogCodec.encode(requireNotNull(store.snapshot))
+        store.snapshot = (ProfileCatalogCodec.decode(snapshot) as CatalogResult.Success).value
+        val reopened = ConnectionScreenState(backgroundScope, store, io, importer)
+        runCurrent()
+        reopened.refreshSubscription()
+        runCurrent()
+        assertEquals(2, requests)
+        assertEquals(listOf("New", "Keep", "First"), reopened.profiles.map { it.profile.label })
+        assertEquals(firstId, reopened.profiles.last().id)
+        assertEquals(selected, reopened.selected?.id)
+        assertEquals("tt://rotated#Keep", reopened.selected?.profile?.rawLink)
+        assertEquals(url, store.snapshot?.subscriptionUrl)
+
+        val previous = store.snapshot
+        reopened.refreshSubscription()
+        runCurrent()
+        assertEquals(3, requests)
+        assertEquals(previous, store.snapshot)
+        reopened.clearCatalog()
+        runCurrent()
+        reopened.refreshSubscription()
+        runCurrent()
+        assertEquals(3, requests)
+        assertTrue(reopened.message.contains("Вставьте ссылку подписки"))
     }
 
     @Test fun subscriptionsAreCancelledByUserFileImportAndReset() = runTest {

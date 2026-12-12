@@ -100,8 +100,8 @@ android {
         minSdk = 26
         targetSdk = 34
         resourceConfigurations += listOf("ru", "en")
-        versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("1000002").get().toInt()
-        versionName = providers.gradleProperty("onetapReleaseVersion").orElse("1.0.2").get()
+        versionCode = providers.gradleProperty("onetapReleaseVersionCode").orElse("1000003").get().toInt()
+        versionName = providers.gradleProperty("onetapReleaseVersion").orElse("1.0.3").get()
     }
 
     signingConfigs {

@@ -32,6 +32,7 @@ internal object ProfileCatalogCodec {
     fun encode(catalog: ProfileCatalog): String = buildJsonObject {
         put("version", VERSION)
         put("selectedProfileId", catalog.selectedId?.let { JsonPrimitive(it.toString()) } ?: JsonNull)
+        catalog.subscriptionUrl?.let { put("subscriptionUrl", it) }
         put("profiles", buildJsonArray {
             catalog.entries.forEach { entry ->
                 add(buildJsonObject {
@@ -69,7 +70,8 @@ internal object ProfileCatalogCodec {
                 null, JsonNull -> null
                 else -> parseId(root.string("selectedProfileId"))
             }
-            CatalogResult.Success(ProfileCatalog(entries.flatMap(CatalogProfile::variants), selectedId))
+            val subscriptionUrl = root["subscriptionUrl"]?.let { root.string("subscriptionUrl") }
+            CatalogResult.Success(ProfileCatalog(entries.flatMap(CatalogProfile::variants), selectedId, subscriptionUrl))
         } catch (_: IllegalArgumentException) {
             CatalogResult.Failure(CatalogError.INVALID_SNAPSHOT)
         }

@@ -35,6 +35,9 @@
       <label for="client-password">Пароль бандла (необязательно)</label>
       <input id="client-password" type="password" maxlength="256" autocomplete="new-password">
       <button id="build-client" type="button" disabled>Сгенерировать и скачать .otvpn</button>
+      <label for="subscription-link">Ссылка подписки (.otvpn)</label>
+      <input id="subscription-link" type="url" readonly spellcheck="false">
+      <button id="copy-subscription" type="button" disabled>Скопировать</button>
     </div>
     <p id="xui-status" role="status" aria-live="polite"></p>
   </section>
@@ -120,6 +123,8 @@
     const search = el("client-search");
     const select = el("client");
     const buildClient = el("build-client");
+    const subscriptionLink = el("subscription-link");
+    const copySubscription = el("copy-subscription");
     const message = el("xui-status");
     let clients = [];
 
@@ -151,13 +156,22 @@
       select.replaceChildren(...results.map(({email}) => new Option(email, email)));
       select.value = results.some(({email}) => email === previous) ? previous : "";
       if (select.selectedIndex === -1 && results.length) select.selectedIndex = 0;
+      updateSelection();
+    }
+
+    function updateSelection() {
       buildClient.disabled = !select.value;
+      const signature = clients.find(({email}) => email === select.value)?.subscriptionToken;
+      subscriptionLink.value = /^[a-f0-9]{64}$/.test(signature ?? "")
+        ? new URL("sub/" + signature + ".otvpn", location.href).href : "";
+      copySubscription.disabled = !subscriptionLink.value;
     }
 
     async function refreshClients() {
       loadClients.disabled = true;
       chooser.hidden = true;
       clients = [];
+      updateSelection();
       message.textContent = "Загрузка пользователей…";
       try {
         const response = await request("clients");
@@ -195,7 +209,18 @@
 
     el("xui").hidden = false;
     search.addEventListener("input", renderClients);
-    select.addEventListener("change", () => { buildClient.disabled = !select.value; });
+    select.addEventListener("change", updateSelection);
+    copySubscription.addEventListener("click", async () => {
+      if (!subscriptionLink.value) return;
+      try {
+        await navigator.clipboard.writeText(subscriptionLink.value);
+        message.textContent = "Ссылка скопирована.";
+      } catch {
+        subscriptionLink.focus();
+        subscriptionLink.select();
+        message.textContent = document.execCommand("copy") ? "Ссылка скопирована." : "Скопируйте выделенную ссылку.";
+      }
+    });
     loadClients.addEventListener("click", refreshClients);
     token.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !loadClients.disabled) refreshClients();

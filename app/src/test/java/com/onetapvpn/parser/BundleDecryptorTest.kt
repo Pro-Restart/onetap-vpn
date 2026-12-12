@@ -82,17 +82,17 @@ class BundleDecryptorTest {
             failure { SubscriptionImporter().loadFile(protected, requestPassword = { null }) })
     }
 
-    private fun encrypt(source: ByteArray, password: CharArray? = null): ByteArray {
-        val salt = ByteArray(16) { it.toByte() }
-        val nonce = ByteArray(12) { (it + 16).toByte() }
-        val header = "OTVPN1".toByteArray() + byteArrayOf(if (password == null) 0 else 1) + salt + nonce
-        val compressed = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(source) } }
-        val spec = PBEKeySpec(password ?: "OneTapVPN OTVPN1 public bundle key".toCharArray(), salt, 600_000, 256)
-        val key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key.encoded, "AES"), GCMParameterSpec(128, nonce))
-        cipher.updateAAD(header)
-        return header + cipher.doFinal(compressed.toByteArray())
+    @Test fun detectsRemoteBundleWithoutExtensionAndImportsItsSubscriptionLinks() = runBlocking {
+        val url = "https://example.com/subscription"
+        val bundle = encrypt("tt://synthetic#Bundle\nhttps://example.com/extra".toByteArray(), "sample".toCharArray())
+        val password = "sample".toCharArray()
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            SubscriptionExchange.Body(if (uri.toString() == url) bundle else "tt://synthetic#Extra".toByteArray())
+        })
+        val report = importer.loadFile(" # Comment\n$url\n".toByteArray(), requestPassword = { password })
+        assertEquals(url, report.sourceUrl)
+        assertEquals(listOf("Bundle", "Extra"), report.profiles.map { it.label })
+        assertTrue(password.all { it == '\u0000' })
     }
 
     private inline fun failure(action: () -> Unit): SubscriptionError {
@@ -103,4 +103,17 @@ class BundleDecryptorTest {
         }
         error("Expected a subscription failure")
     }
+}
+
+internal fun encrypt(source: ByteArray, password: CharArray? = null): ByteArray {
+    val salt = ByteArray(16) { it.toByte() }
+    val nonce = ByteArray(12) { (it + 16).toByte() }
+    val header = "OTVPN1".toByteArray() + byteArrayOf(if (password == null) 0 else 1) + salt + nonce
+    val compressed = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(source) } }
+    val spec = PBEKeySpec(password ?: "OneTapVPN OTVPN1 public bundle key".toCharArray(), salt, 600_000, 256)
+    val key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key.encoded, "AES"), GCMParameterSpec(128, nonce))
+    cipher.updateAAD(header)
+    return header + cipher.doFinal(compressed.toByteArray())
 }

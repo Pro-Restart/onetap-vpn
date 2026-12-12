@@ -477,6 +477,10 @@ def attachment(email):
     return f"attachment; filename=\"{fallback}.otvpn\"; filename*=UTF-8''{quote(stem + '.otvpn', safe='')}"
 
 
+def subscription_token(admin_token, email):
+    return hmac.digest(admin_token, email.encode("utf-8"), "sha256").hex()
+
+
 def handler_for(config, panel, nodes=()):
     page = (HERE / "bundle-builder.html").read_bytes()
 
@@ -513,6 +517,7 @@ def handler_for(config, panel, nodes=()):
             return False
 
         def do_GET(self):
+            subscription = re.fullmatch(r"/sub/([0-9a-f]{64})\.otvpn", self.path)
             if self.path in {"/", "/bundle-builder.html"}:
                 self.respond(HTTPStatus.OK, page, "text/html; charset=utf-8")
             elif self.path == "/api/clients":
@@ -522,7 +527,23 @@ def handler_for(config, panel, nodes=()):
                     except PanelError:
                         self.panel_failure()
                     else:
+                        for client in clients:
+                            client["subscriptionToken"] = subscription_token(config.token, client["email"])
                         self.json_response(HTTPStatus.OK, {"clients": clients})
+            elif subscription:
+                try:
+                    inbounds = panel.inbounds()
+                except PanelError:
+                    self.panel_failure()
+                    return
+                email = None
+                for client in client_list(inbounds):
+                    if hmac.compare_digest(subscription[1], subscription_token(config.token, client["email"])):
+                        email = client["email"]
+                if email is None:
+                    self.json_response(HTTPStatus.NOT_FOUND, {"error": "Подписка не найдена."})
+                    return
+                self.send_bundle(inbounds, email, "", "config")
             else:
                 self.json_response(HTTPStatus.NOT_FOUND, {"error": "Страница не найдена."})
 
@@ -552,10 +573,15 @@ def handler_for(config, panel, nodes=()):
                 self.json_response(HTTPStatus.BAD_REQUEST, {"error": "Некорректный запрос."})
                 return
             try:
-                links, extra = collect_bundle_links(config, panel.inbounds(), email, nodes)
+                inbounds = panel.inbounds()
             except PanelError:
                 self.panel_failure()
                 return
+            self.send_bundle(inbounds, email, password, email)
+
+        def send_bundle(self, inbounds, email, password, filename):
+            try:
+                links, extra = collect_bundle_links(config, inbounds, email, nodes)
             except NodeError:
                 self.json_response(HTTPStatus.BAD_GATEWAY, {
                     "error": "Не удалось получить персональные профили со всех узлов. Повторите попытку."
@@ -572,7 +598,7 @@ def handler_for(config, panel, nodes=()):
             except (ValueError, OSError):
                 self.json_response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Не удалось создать бандл. Проверьте конфигурацию генератора."})
                 return
-            self.respond(HTTPStatus.OK, bundle, "application/octet-stream", Content_Disposition=attachment(email))
+            self.respond(HTTPStatus.OK, bundle, "application/octet-stream", Content_Disposition=attachment(filename))
 
         def panel_failure(self):
             self.json_response(HTTPStatus.BAD_GATEWAY, {"error": "Не удалось получить данные из панели 3x-ui."})

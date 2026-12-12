@@ -14,6 +14,7 @@ import com.onetapvpn.profiles.CatalogProfile
 import com.onetapvpn.profiles.CatalogResult
 import com.onetapvpn.profiles.ProfileCatalog
 import com.onetapvpn.profiles.ProfileCatalogStore
+import com.onetapvpn.profiles.SubscriptionRepository
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -167,11 +168,37 @@ internal class ConnectionScreenState(
         }
     }
 
-    fun importSubscription(url: String, httpConfirmed: Boolean = false) {
+    fun importSubscription(
+        url: String,
+        httpConfirmed: Boolean = false,
+        requestPassword: (suspend (Boolean) -> CharArray?)? = null,
+        confirmHttp: (suspend () -> Boolean)? = null
+    ) {
         if (!canChangeCatalog) return
         runImport("Не удалось загрузить подписку", subscription = true) {
-            subscriptionImporter.load(url, httpConfirmed)
+            subscriptionImporter.load(
+                url, httpConfirmed,
+                requestPassword = requestPassword?.let { ask ->
+                    { retry -> withContext(Dispatchers.Main.immediate) { ask(retry) } }
+                },
+                confirmHttp = confirmHttp?.let { ask ->
+                    { withContext(Dispatchers.Main.immediate) { ask() } }
+                }
+            )
         }
+    }
+
+    fun refreshSubscription(
+        requestPassword: (suspend (Boolean) -> CharArray?)? = null,
+        confirmHttp: (suspend () -> Boolean)? = null
+    ) {
+        if (!canChangeCatalog || loadingSubscription) return
+        val url = catalog.subscriptionUrl
+        if (url == null) {
+            message = "Вставьте ссылку подписки, чтобы обновлять список серверов"
+            return
+        }
+        importSubscription(url, requestPassword = requestPassword, confirmHttp = confirmHttp)
     }
 
     fun cancelSubscription() {
@@ -204,7 +231,7 @@ internal class ConnectionScreenState(
                 }
                 ensureActive()
                 if (generation != importGeneration) return@launch
-                if (imported != null) save(imported)
+                if (imported != null) save(SubscriptionRepository.replace(catalog, imported, report.sourceUrl))
                 val count = if (report.profiles.isEmpty()) "Ни одна ссылка не распознана"
                     else "Распознано профилей: ${report.profiles.size}"
                 val details = buildList {

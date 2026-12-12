@@ -35,7 +35,8 @@ internal data class CatalogProfile(
 
 internal data class ProfileCatalog(
     val entries: List<CatalogProfile> = emptyList(),
-    val selectedId: UUID? = null
+    val selectedId: UUID? = null,
+    val subscriptionUrl: String? = null
 ) {
     val selected: CatalogProfile?
         get() = entries.firstOrNull { it.id == selectedId } ?: entries.firstOrNull()

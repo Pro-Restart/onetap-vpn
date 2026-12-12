@@ -50,12 +50,23 @@ internal class SubscriptionImporter(
     private val transport: SubscriptionTransport = NetworkSubscriptionTransport,
     private val timeoutMillis: Long = 20_000
 ) {
-    suspend fun load(input: String, httpConfirmed: Boolean): LinkParser.ImportReport {
+    suspend fun load(
+        input: String,
+        httpConfirmed: Boolean,
+        requestPassword: (suspend (Boolean) -> CharArray?)? = null,
+        confirmHttp: (suspend () -> Boolean)? = null
+    ): LinkParser.ImportReport = load(input, httpConfirmed, requestPassword, confirmHttp, expandBundle = true)
+
+    private suspend fun load(
+        input: String,
+        httpConfirmed: Boolean,
+        requestPassword: (suspend (Boolean) -> CharArray?)?,
+        confirmHttp: (suspend () -> Boolean)?,
+        expandBundle: Boolean
+    ): LinkParser.ImportReport {
         val initial = subscriptionUri(input)
-        if (initial.scheme.equals("http", true) && !httpConfirmed) {
-            throw SubscriptionFailure(SubscriptionError.HTTP_CONFIRMATION_REQUIRED)
-        }
-        return try {
+        val allowHttp = allowHttp(initial.scheme.equals("http", true), httpConfirmed, confirmHttp)
+        val (resolved, bytes) = try {
             withTimeoutOrNull(timeoutMillis) { download(initial) }
                 ?: throw SubscriptionFailure(SubscriptionError.TIMEOUT)
         } catch (timeout: SocketTimeoutException) {
@@ -67,6 +78,14 @@ internal class SubscriptionImporter(
         } catch (_: Exception) {
             throw SubscriptionFailure(SubscriptionError.NETWORK)
         }
+        val isBundle = BundleDecryptor.recognizes(bytes) ||
+            initial.path.endsWith(".otvpn", true) || resolved.path.endsWith(".otvpn", true)
+        val report = when {
+            !isBundle -> decodeSubscription(bytes)
+            expandBundle -> loadFile(bytes, allowHttp, bundleFile = true, requestPassword, confirmHttp)
+            else -> combineSubscriptionParts(readParts(bytes, bundleFile = true, requestPassword))
+        }
+        return report.copy(sourceUrl = initial.toASCIIString())
     }
 
     suspend fun loadFile(
@@ -76,32 +95,32 @@ internal class SubscriptionImporter(
         requestPassword: (suspend (retry: Boolean) -> CharArray?)? = null,
         confirmHttp: (suspend () -> Boolean)? = null
     ): LinkParser.ImportReport {
-        val content = if (bundleFile || BundleDecryptor.recognizes(bytes)) decryptBundle(bytes, requestPassword) else bytes
-        val parts = try {
-            currentCoroutineContext().ensureActive()
-            subscriptionParts(content)
-        } finally {
-            if (content !== bytes) content.fill(0)
+        val isBundle = bundleFile || BundleDecryptor.recognizes(bytes)
+        val parts = readParts(bytes, isBundle, requestPassword)
+        val entries = parts.filterIsInstance<SubscriptionPart.Links>().flatMap { it.entries }
+            .map(String::trim).filter { it.isNotEmpty() && !it.startsWith('#') }
+        val needsHttp = entries.any {
+            it.startsWith("http://", true) && !FreeTurnLinkParser.isBareCall(it)
         }
-        val needsHttp = parts.filterIsInstance<SubscriptionPart.Links>().any { part ->
-                part.entries.any { it.trim().startsWith("http://", true) && !FreeTurnLinkParser.isBareCall(it.trim()) }
-        }
-        val allowHttp = httpConfirmed || needsHttp && confirmHttp?.invoke() == true
-        if (needsHttp && !allowHttp) throw SubscriptionFailure(
-            if (confirmHttp == null) SubscriptionError.HTTP_CONFIRMATION_REQUIRED else SubscriptionError.IMPORT_CANCELLED
-        )
+        val allowHttp = allowHttp(needsHttp, httpConfirmed, confirmHttp)
 
         return withTimeoutOrNull(timeoutMillis) {
             val result = ImportAccumulator()
             var failure: SubscriptionFailure? = null
+            var sourceUrl: String? = null
             for (part in parts) when (part) {
                 is SubscriptionPart.Yaml -> result.append(part.report)
                 is SubscriptionPart.Links -> for (entry in part.entries) {
                     val link = entry.trim()
                     if (isSubscriptionUrl(link) && !FreeTurnLinkParser.isBareCall(link)) {
                         try {
-                            result.append(load(link, allowHttp))
+                            val report = load(link, allowHttp, requestPassword, confirmHttp, expandBundle = !isBundle)
+                            result.append(report)
+                            if (entries.size == 1 && parts.none { it is SubscriptionPart.Yaml }) {
+                                sourceUrl = report.sourceUrl
+                            }
                         } catch (error: SubscriptionFailure) {
+                            if (error.reason == SubscriptionError.IMPORT_CANCELLED) throw error
                             failure = failure ?: error
                             result.reject()
                         }
@@ -111,8 +130,33 @@ internal class SubscriptionImporter(
                 }
             }
             if (result.size == 0) failure?.let { throw it }
-            result.result()
+            result.result().copy(sourceUrl = sourceUrl)
         } ?: throw SubscriptionFailure(SubscriptionError.TIMEOUT)
+    }
+
+    private suspend fun allowHttp(
+        needed: Boolean,
+        confirmed: Boolean,
+        confirm: (suspend () -> Boolean)?
+    ): Boolean {
+        if (confirmed || !needed) return confirmed
+        if (confirm == null) throw SubscriptionFailure(SubscriptionError.HTTP_CONFIRMATION_REQUIRED)
+        if (!confirm()) throw SubscriptionFailure(SubscriptionError.IMPORT_CANCELLED)
+        return true
+    }
+
+    private suspend fun readParts(
+        bytes: ByteArray,
+        bundleFile: Boolean,
+        requestPassword: (suspend (Boolean) -> CharArray?)?
+    ): List<SubscriptionPart> {
+        val content = if (bundleFile) decryptBundle(bytes, requestPassword) else bytes
+        return try {
+            currentCoroutineContext().ensureActive()
+            subscriptionParts(content)
+        } finally {
+            if (content !== bytes) content.fill(0)
+        }
     }
 
     private suspend fun decryptBundle(
@@ -136,11 +180,11 @@ internal class SubscriptionImporter(
         }
     }
 
-    private suspend fun download(initial: URI): LinkParser.ImportReport {
+    private suspend fun download(initial: URI): Pair<URI, ByteArray> {
         var uri = initial
         repeat(4) { hop ->
             when (val response = transport.get(uri)) {
-                is SubscriptionExchange.Body -> return decodeSubscription(response.bytes)
+                is SubscriptionExchange.Body -> return uri to response.bytes
                 is SubscriptionExchange.Redirect -> {
                     if (hop == 3) throw SubscriptionFailure(SubscriptionError.REDIRECT)
                     val next = try {
