@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from access_db import AccessDB, username
-from admin_cli import AdminOperations, main as admin_cli
+from admin_cli import AdminOperations, IncompleteRevoke, main as admin_cli
 from remote_nodes import NodeError, NodeSync
 from test_xui_bundle_server import EMAIL, UUID, cleartext, inbound, running
 from aiogram import Bot, Dispatcher
@@ -20,7 +20,7 @@ from aiogram.types import Update
 
 from tg_bot import BotConfig, BuilderApi, bot_router, contact_url, menu
 from trusttunnel_credentials import rename_credentials
-from xui_bundle_server import BundleSubscriptions, Config, handler_for, personal_links, subscription_token
+from xui_bundle_server import BundleError, BundleSubscriptions, Config, client_list, handler_for, personal_links, subscription_token
 
 
 class Panel:
@@ -31,6 +31,23 @@ class Panel:
             {"enable": True, "email": EMAIL, "auth": "sample-auth"},
         ], {}), "id": 2}]
         self.changes = []
+
+    def provision_client(self, email, inbounds, *, existing=False):
+        if existing:
+            self.changes.append("attach")
+        else:
+            self.changes.append("add")
+        for row in inbounds:
+            settings = json.loads(row["settings"])
+            settings["clients"].append({"enable": True, "email": email, "id": UUID, "auth": "sample-auth"})
+            row["settings"] = json.dumps(settings)
+
+    def delete_client(self, email):
+        self.changes.append("delete")
+        for row in self.rows:
+            settings = json.loads(row["settings"])
+            settings["clients"] = [item for item in settings["clients"] if item["email"] != email]
+            row["settings"] = json.dumps(settings)
 
     def inbounds(self):
         return self.rows
@@ -72,7 +89,7 @@ class TelegramBotTest(unittest.TestCase):
         self.assertEqual(reopened.authenticate(999, "alice"), (False, None))
         self.assertEqual(reopened.authenticate(999, "admin"), (False, None))
         self.assertEqual(reopened.authenticate(202, "new_username"), (False, EMAIL))
-        self.db.revoke("@Alice")
+        AdminOperations(self.db, Panel()).revoke("@Alice")
         self.assertEqual(reopened.authenticate(202, "alice"), (False, None))
         self.assertTrue(self.db.blocked(EMAIL))
         self.db.remove_admin("@Admin")
@@ -80,13 +97,19 @@ class TelegramBotTest(unittest.TestCase):
 
     def test_cli_commands_and_interactive_menu(self):
         panel = Panel()
-        operations = AdminOperations(self.db, panel, inbound_ids=(1, 2))
+        panel.rows.extend([
+            {**panel.rows[0], "id": 3, "enable": False},
+            {**panel.rows[0], "id": 4, "excludeFromSub": True},
+            {**panel.rows[0], "id": 5, "remark": "Second VLESS"},
+        ])
+        operations = AdminOperations(self.db, panel)
         with patch("admin_cli.environment", return_value={"ACCESS_DB_PATH": str(self.path)}), \
                 patch("admin_cli.AdminOperations.from_env", return_value=operations), contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(admin_cli(["admin-add", "@OWNER"]), 0)
             self.assertEqual(admin_cli(["grant", "@NewUser"]), 0)
             self.assertEqual(panel.changes, ["add"])
-            self.assertEqual(len([uri for uri in personal_links(panel.rows, "newuser", "vpn.example.com")]), 2)
+            self.assertEqual([row["id"] for row in panel.rows
+                              if any(c["email"] == "newuser" for c in json.loads(row["settings"])["clients"])], [1, 2, 5])
             with patch("builtins.input", side_effect=["5", "0"]):
                 self.assertEqual(admin_cli([]), 0)
             self.assertIn("@newuser", output.getvalue())
@@ -95,6 +118,8 @@ class TelegramBotTest(unittest.TestCase):
             self.assertEqual(admin_cli(["revoke", "@newuser"]), 0)
             self.assertEqual(admin_cli(["admin-remove", "@owner"]), 0)
         self.assertFalse(self.db.user("newuser")["has_access"])
+        self.assertIsNone(self.db.user("newuser")["xui_client_email"])
+        self.assertEqual(panel.changes, ["add", "update/newuser", "delete"])
         self.assertFalse(self.db.admins())
 
     def test_global_rename_resumes_after_partial_failure_and_invalidates_cached_old_token(self):
@@ -150,6 +175,56 @@ class TelegramBotTest(unittest.TestCase):
         self.assertEqual(rename_credentials(new, "alice", "bob"), new)
         with self.assertRaises(ValueError):
             rename_credentials(old + new, "alice", "bob")
+
+    def test_revoke_continues_after_node_failure_retries_and_rotates_bearer_token(self):
+        panel = Panel()
+        calls = []
+        fail = [True]
+
+        def remove(kind, email):
+            calls.append((kind, email))
+            if kind == "freeturn" and fail[0]:
+                raise NodeError("Synthetic")
+
+        nodes = [SimpleNamespace(kind=kind, remove=lambda email, kind=kind: remove(kind, email),
+                                 synchronize=lambda *_: NodeSync("tt://synthetic"))
+                 for kind in ("freeturn", "trusttunnel")]
+        operations = AdminOperations(self.db, panel, nodes)
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token")
+        subscriptions = BundleSubscriptions(config, panel, access=self.db)
+        self.addCleanup(subscriptions.executor.shutdown)
+        operations.grant("alice")
+        old_token = subscriptions.token("alice")
+        self.assertTrue(subscriptions.get(old_token).startswith(b"OTVPN1"))
+        with self.assertRaisesRegex(IncompleteRevoke, "FreeTurn"):
+            operations.revoke("alice")
+        self.assertEqual(calls, [("freeturn", "alice"), ("trusttunnel", "alice")])
+        self.assertFalse(self.db.user("alice")["has_access"])
+        self.assertIsNone(self.db.user("alice")["xui_client_email"])
+        self.assertTrue(self.db.blocked("alice"))
+        self.assertNotIn("alice", {item["email"] for item in client_list(panel.rows)})
+        with self.assertRaises(ValueError):
+            operations.grant("alice")
+        fail[0] = False
+        operations.revoke("alice")
+        operations.grant("alice")
+        new_token = subscriptions.token("alice")
+        self.assertNotEqual(old_token, new_token)
+        with self.assertRaises(BundleError):
+            subscriptions.get(old_token)
+        self.assertTrue(subscriptions.get(new_token).startswith(b"OTVPN1"))
+
+    def test_cli_loads_dotenv_from_config_dir_without_overriding_environment(self):
+        env = self.path.parent / ".env"
+        file_db = self.path.parent / "file.db"
+        env.write_text(f"ACCESS_DB_PATH={file_db.as_posix()}\n", encoding="utf-8")
+        with patch("xui_bundle_server.environment_path", return_value=env), \
+                patch.dict("os.environ", {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(admin_cli(["admin-add", "@FromFile"]), 0)
+            with patch.dict("os.environ", {"ACCESS_DB_PATH": str(self.path)}):
+                self.assertEqual(admin_cli(["admin-add", "@FromEnv"]), 0)
+        self.assertEqual([row["tg_username"] for row in AccessDB(file_db).admins()], ["fromfile"])
+        self.assertEqual([row["tg_username"] for row in self.db.admins()], ["fromenv"])
 
     def test_denied_menu_has_contact_and_request_actions_and_request_is_single_use(self):
         self.db.add_admin("@Developer")

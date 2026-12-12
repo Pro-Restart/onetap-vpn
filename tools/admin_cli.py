@@ -3,46 +3,38 @@
 
 import argparse
 import os
-import secrets
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
-from uuid import uuid4
 
 from access_db import AccessDB, DEFAULT_ACCESS_DB, username
 from remote_nodes import NodeError, load_remote_nodes, valid_client_name
 from xui_bundle_server import (
-    Config, PanelError, XuiPanel, active_accounts, client_list, environment, inbound_order, object_field,
+    Config, PanelError, XuiPanel, active_accounts, client_list, environment, inbound_order, panel_records,
 )
 
 
 def panel_rows(inbounds, email):
-    rows = []
-    for inbound in inbounds:
-        if not isinstance(inbound, dict):
-            continue
-        clients = object_field(inbound.get("settings")).get("clients")
-        if isinstance(clients, list):
-            rows.extend(inbound for client in clients if isinstance(client, dict) and client.get("email") == email)
-    return rows
+    return [inbound for inbound, _ in panel_records(inbounds, email)]
+
+
+class IncompleteRevoke(Exception):
+    def __init__(self, failures):
+        super().__init__("Доступ в приложении закрыт. Удаление не подтверждено: "
+                         + ", ".join(failures) + ". Повторите revoke после восстановления сервисов.")
 
 
 class AdminOperations:
-    def __init__(self, database, panel, nodes=(), inbound_ids=()):
+    def __init__(self, database, panel, nodes=()):
         self.db = database
         self.panel = panel
         self.nodes = nodes
-        self.inbound_ids = inbound_ids
 
     @classmethod
     def from_env(cls, database):
         config = Config.from_env()
-        inbound_ids = tuple(int(value) for value in environment().get("XUI_PROVISION_INBOUND_IDS", "").split(",")
-                            if value.strip())
-        if any(value <= 0 for value in inbound_ids):
-            raise ValueError("Некорректные ID инбаундов.")
-        return cls(database, XuiPanel(config), load_remote_nodes(config.remote_nodes_file), inbound_ids)
+        return cls(database, XuiPanel(config), load_remote_nodes(config.remote_nodes_file))
 
     def each_node(self, operation):
         if self.nodes:
@@ -52,6 +44,8 @@ class AdminOperations:
     def grant(self, name, email=None, telegram_id=None):
         name = username(name)
         with self.db.exclusive():
+            if self.db.revocation_pending(name):
+                raise ValueError("Сначала завершите начатый отзыв доступа.")
             saved = self.db.user(name)
             previous = (saved["xui_client_email"] if saved else None)
             if previous and email and previous != email:
@@ -70,21 +64,25 @@ class AdminOperations:
                 row["xui_client_email"] == email and row["tg_username"] != name for row in self.db.users()
             ):
                 raise ValueError("Клиент уже привязан или переименовывается.")
-            if not panel_rows(rows, email):
+            attached = {row["id"] for row in panel_rows(rows, email)}
+            owner = self.db.provisioning_owner(email)
+            if owner and owner != name:
+                raise ValueError("Клиент уже подготавливается для другого пользователя.")
+            if not attached or owner:
                 if email != name:
                     raise ValueError("Указанный клиент не найден в 3x-ui.")
                 candidates = [row for row in rows if isinstance(row, dict) and row.get("enable") is True
-                              and row.get("excludeFromSub") is not True
-                              and row.get("protocol") in {"vless", "vmess", "trojan", "hysteria", "hysteria2", "hy2"}
-                              and type(row.get("id")) is int and row["id"] > 0]
-                ids = self.inbound_ids or tuple(row["id"] for row in sorted(candidates, key=inbound_order)[:1])
-                if not ids or not set(ids).issubset({row["id"] for row in candidates}):
+                              and row.get("excludeFromSub") is not True]
+                if not candidates or not all(type(row.get("id")) is int and row["id"] > 0 for row in candidates):
                     raise ValueError("Нет подходящих инбаундов для нового клиента.")
-                client = {"email": email, "id": str(uuid4()), "auth": secrets.token_urlsafe(24),
-                          "password": secrets.token_urlsafe(24), "subId": secrets.token_hex(12),
-                          "security": "auto", "enable": True}
-                self.panel.write_client("add", {"client": client, "inboundIds": list(ids)})
-                rows = self.panel.inbounds()
+                if not owner:
+                    self.db.begin_provisioning(name, email)
+                missing = sorted((row for row in candidates if row["id"] not in attached), key=inbound_order)
+                if missing:
+                    self.panel.provision_client(email, missing, existing=bool(attached))
+                    rows = self.panel.inbounds()
+                if not {row["id"] for row in candidates}.issubset({row["id"] for row in panel_rows(rows, email)}):
+                    raise PanelError()
             if email not in {entry["email"] for entry in client_list(rows)}:
                 raise ValueError("В 3x-ui нет активного подписочного профиля этого клиента.")
             password = active_accounts(rows).get(email)
@@ -130,7 +128,27 @@ class AdminOperations:
 
     def revoke(self, name):
         with self.db.exclusive():
-            self.db.revoke(name)
+            row = self.db.user(name)
+            if row and row["xui_client_email"] and self.db.rename_target(row["xui_client_email"]):
+                raise ValueError("Сначала завершите начатое переименование.")
+            email = self.db.begin_revoke(name)
+            if email is None:
+                return
+            failures = []
+            if valid_client_name(email):
+                operations = [("3x-ui", self.panel.delete_client)]
+                operations.extend((f"{'FreeTurn' if node.kind == 'freeturn' else 'TrustTunnel'} №{index}", node.remove)
+                                  for index, node in enumerate(self.nodes, start=1))
+                for label, remove in operations:
+                    try:
+                        remove(email)
+                    except (NodeError, PanelError, ValueError, OSError):
+                        failures.append(label)
+            else:
+                failures.append("некорректная привязка")
+            self.db.finish_revoke(name, email, complete=not failures)
+            if failures:
+                raise IncompleteRevoke(failures)
 
     @staticmethod
     def validate_client(name):
@@ -149,9 +167,6 @@ def execute(db, command, args, operations=None):
         db.add_admin(*args)
     elif command == "admin-remove":
         db.remove_admin(*args)
-    elif command == "revoke":
-        with db.exclusive():
-            db.revoke(*args)
     elif command == "list":
         return format_users(db)
     else:
@@ -197,8 +212,13 @@ def main(argv=None):
                 command = choices[int(choice) - 1]
                 args = [input(f"{name} ").strip() for name in COMMANDS[command]]
                 print(execute(db, command, args))
+            except IncompleteRevoke as error:
+                print(error, file=sys.stderr)
             except (PanelError, NodeError, ValueError, OSError, sqlite3.Error):
                 print("Операция не завершена. Проверьте параметры и доступность сервисов.", file=sys.stderr)
+    except IncompleteRevoke as error:
+        print(error, file=sys.stderr)
+        return 1
     except (PanelError, NodeError, ValueError, OSError, sqlite3.Error):
         print("Операция не завершена. Проверьте параметры и доступность сервисов.", file=sys.stderr)
         return 1

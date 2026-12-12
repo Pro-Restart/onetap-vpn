@@ -90,6 +90,30 @@ def rename_credentials(original, old, new, *, check_only=False):
     raise ValueError("Cannot safely rewrite credentials")
 
 
+def remove_credentials(original, name):
+    if not valid_client_name(name):
+        raise ValueError("Invalid client name")
+    parsed = tomllib.loads(original)
+    remaining = [row for row in parsed.get("client", []) if row.get("username") != name]
+    if len(remaining) == len(parsed.get("client", [])):
+        return original
+    sections = re.split(r"(?m)(?=^[ \t]*\[\[?[^\]\r\n]+\]\]?[ \t]*(?:#.*)?\r?$)", original)
+    kept = []
+    for section in sections:
+        if re.match(r"^[ \t]*\[\[[ \t]*client[ \t]*\]\]", section):
+            if tomllib.loads(section)["client"][0].get("username") == name:
+                continue
+        kept.append(section)
+    updated = "".join(kept)
+    if remaining:
+        parsed["client"] = remaining
+    else:
+        parsed.pop("client")
+    if tomllib.loads(updated) != parsed:
+        raise ValueError("Cannot safely remove credentials")
+    return updated
+
+
 def update_node(request):
     import fcntl
 
@@ -112,6 +136,8 @@ def update_node(request):
                 return {"link": None, "failures": 0}
         else:
             proposed = original
+        if "remove" in request:
+            proposed = remove_credentials(proposed, request["remove"])
         updated, existing, failures = update_credentials(proposed, request["clients"])
         commands = {"cwd": path.parent, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                     "timeout": request["commandTimeout"], "check": True}

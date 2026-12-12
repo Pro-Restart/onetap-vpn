@@ -22,7 +22,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from build_bundle import MAX_BYTES
 from access_db import AccessDB, DEFAULT_ACCESS_DB, username
-from admin_cli import AdminOperations, format_users
+from admin_cli import AdminOperations, IncompleteRevoke, format_users
 from remote_nodes import NodeError
 from xui_bundle_server import PanelError
 from xui_bundle_server import NoRedirect, environment
@@ -190,6 +190,8 @@ def bot_router(config, api, db, operations):
                 await message.answer("Проверьте число параметров и повторите действие.")
                 return
             await message.answer("Готово.")
+        except IncompleteRevoke as error:
+            await message.answer(str(error))
         except errors:
             await message.answer("Операция не завершена. Проверьте параметры и доступность сервисов.")
 

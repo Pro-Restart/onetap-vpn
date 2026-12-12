@@ -22,9 +22,10 @@ from build_bundle import APP_KEY, ITERATIONS
 from remote_nodes import (
     NodeError, NodeSync, RemoteNode, describe_freeturn_link, freeturn_name, load_remote_nodes, parse_freeturn_reply,
 )
-from trusttunnel_credentials import update_credentials, valid_client_name
+from trusttunnel_credentials import remove_credentials, update_credentials, valid_client_name
 from xui_bundle_server import (
-    BundleSubscriptions, Config, XuiPanel, active_accounts, client_list, handler_for, personal_links, subscription_token,
+    BundleSubscriptions, Config, PanelError, PanelRouteMissing, XuiPanel, active_accounts, client_list, handler_for,
+    personal_links, subscription_token,
 )
 
 
@@ -75,6 +76,66 @@ def cleartext(bundle, password=""):
 
 
 class BundleServerTest(unittest.TestCase):
+    def test_legacy_provision_uses_every_requested_inbound_and_protocol_flow(self):
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token")
+        panel = XuiPanel(config)
+        rows = [{**VLESS, "id": 7}, {**HYSTERIA, "id": 8},
+                {**VLESS, "id": 9, "disableFlow": True}]
+        with patch.object(panel, "write_client", side_effect=PanelRouteMissing), patch.object(panel, "write_panel") as write:
+            panel.provision_client(EMAIL, rows)
+        self.assertEqual([call.args[0] for call in write.call_args_list], ["/panel/api/inbounds/addClient"] * 3)
+        payloads = [call.args[1] for call in write.call_args_list]
+        self.assertEqual([item["id"] for item in payloads], [7, 8, 9])
+        clients = [json.loads(item["settings"])["clients"][0] for item in payloads]
+        self.assertEqual([client["flow"] for client in clients], ["xtls-rprx-vision", "", ""])
+        self.assertEqual(len({client["id"] for client in clients}), 3)
+        self.assertEqual(len({client["subId"] for client in clients}), 1)
+
+    def test_legacy_panel_delete_uses_protocol_identifiers_and_continues_after_failure(self):
+        panel = XuiPanel(Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token"))
+        trojan = {**inbound("trojan", 443, "", [{"email": EMAIL, "password": "sample+/secret"}], {}), "id": 8,
+                  "enable": False, "excludeFromSub": True}
+        rows = [{**VLESS, "id": 7}, trojan]
+        with patch.object(panel, "write_client", side_effect=PanelRouteMissing), \
+                patch.object(panel, "inbounds", return_value=rows), \
+                patch.object(panel, "write_panel", side_effect=[PanelError(), {}]) as write:
+            with self.assertRaises(PanelError):
+                panel.delete_client(EMAIL)
+        self.assertEqual([call.args[0] for call in write.call_args_list], [
+            f"/panel/api/inbounds/7/delClient/{UUID}",
+            "/panel/api/inbounds/8/delClient/sample%2B%2Fsecret",
+        ])
+
+    def test_modern_panel_delete_uses_email_api_and_checks_for_remaining_inbounds(self):
+        panel = XuiPanel(Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token"))
+        with patch.object(panel, "write_client", return_value={"success": True}) as write, \
+                patch.object(panel, "inbounds", return_value=[]):
+            panel.delete_client(EMAIL)
+        write.assert_called_once_with("del/alice%40example.test", {})
+        with patch.object(panel, "write_client", return_value={"obj": {"nodePending": True}}):
+            with self.assertRaises(PanelError):
+                panel.delete_client(EMAIL)
+
+    def test_trusttunnel_removal_preserves_other_tables_and_is_idempotent(self):
+        before = ('title = "test"\n[[client]]\nusername = "alice"\npassword = "synthetic"\n'
+                  '[[client]]\nusername = "bob"\npassword = "second"\n[other]\nkey = true\n')
+        after = remove_credentials(before, "alice")
+        self.assertEqual(tomllib.loads(after), {"title": "test", "client": [
+            {"username": "bob", "password": "second"}], "other": {"key": True}})
+        self.assertEqual(remove_credentials(after, "alice"), after)
+        self.assertNotIn("client", tomllib.loads(remove_credentials(after, "bob")))
+
+    def test_freeturn_removes_alias_and_accepts_not_found(self):
+        node = RemoteNode(name="turn", host="turn.example.com", port=22, user="root", identity=Path("synthetic"),
+                          known_hosts=None, timeout=20, kind="freeturn", options={"binaryPath": "freeturn"})
+        replies = [SimpleNamespace(stdout=b'{"proto":3,"result":"ok"}', returncode=0),
+                   SimpleNamespace(stdout=b'{"proto":3,"result":"err","code":"not_found"}', returncode=1)]
+        with patch.object(node, "ssh", side_effect=replies) as ssh:
+            node.remove(EMAIL)
+            node.remove(EMAIL)
+        self.assertEqual([call.args[0] for call in ssh.call_args_list],
+                         [["freeturn", "client-remove", f"--name={freeturn_name(EMAIL)}"]] * 2)
+
     def test_vless_reality_exports_only_client_fields(self):
         uri, = personal_links([VLESS, VLESS, {**VLESS, "enable": False}], EMAIL, "vpn.example.com")
         parsed = urlsplit(uri)

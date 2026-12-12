@@ -173,9 +173,12 @@ class RemoteNode:
                 failures += 1
         return NodeSync(link, failures)
 
-    def sync_trusttunnel(self, clients, selected, rename=None):
-        payload = json.dumps({**self.options, "clients": clients, "selected": selected,
-                              "rename": rename, "commandTimeout": self.timeout / 3}).encode("utf-8")
+    def sync_trusttunnel(self, clients, selected, rename=None, *, remove=None):
+        request = {**self.options, "clients": clients, "selected": selected,
+                   "rename": rename, "commandTimeout": self.timeout / 3}
+        if remove is not None:
+            request["remove"] = remove
+        payload = json.dumps(request).encode("utf-8")
         if len(payload) > MAX_RPC_BYTES:
             raise NodeError("Too many clients for a TrustTunnel sync")
         helper = Path(__file__).with_name("trusttunnel_credentials.py").read_text(encoding="utf-8")
@@ -216,17 +219,29 @@ class RemoteNode:
                     raise NodeError("FreeTurn could not create the replacement")
             elif status != "ok":
                 raise NodeError("FreeTurn replacement is unavailable")
-            status, _ = self.freeturn_rpc("client-conf", old_name)
-            if status == "not_found":
+            self.remove_freeturn(old_name)
+
+    def remove_freeturn(self, name):
+        result = self.ssh([self.options["binaryPath"], "client-remove", f"--name={name}"])
+        try:
+            reply = json.loads(result.stdout)
+            if not isinstance(reply, dict):
+                raise ValueError()
+            if reply.get("result") == "err" and reply.get("code") == "not_found" and reply.get("proto", 3) == 3:
                 return
-            result = self.ssh([self.options["binaryPath"], "client-remove", f"--name={old_name}"])
-            try:
-                reply = json.loads(result.stdout)
-                if (not isinstance(reply, dict) or reply.get("proto") != 3 or
-                        reply.get("result") != "ok" or result.returncode != 0):
-                    raise ValueError()
-            except (ValueError, RecursionError):
-                raise NodeError("FreeTurn could not retire the previous client") from None
+            if reply.get("proto") != 3 or reply.get("result") != "ok" or result.returncode != 0:
+                raise ValueError()
+        except (ValueError, RecursionError):
+            raise NodeError("FreeTurn could not remove the client") from None
+
+    def remove(self, name):
+        if not valid_client_name(name):
+            raise NodeError("Invalid client name")
+        with self.lock:
+            if self.kind == "freeturn":
+                self.remove_freeturn(freeturn_name(name))
+            elif self.sync_trusttunnel({}, None, remove=name).failures:
+                raise NodeError("TrustTunnel could not remove the client")
 
     def synchronize(self, clients, selected=None):
         if (selected is not None and selected not in clients) or not all(map(valid_client_name, clients)):

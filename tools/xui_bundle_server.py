@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from urllib.request import (
     Request,
     build_opener,
 )
+from uuid import uuid4
 
 from build_bundle import MAX_BYTES, MAX_PASSWORD_LENGTH, build_bundle
 from access_db import AccessDB, DEFAULT_ACCESS_DB
@@ -54,7 +56,17 @@ class PanelError(Exception):
     pass
 
 
-def environment(path=HERE / ".env"):
+class PanelRouteMissing(PanelError):
+    pass
+
+
+def environment_path():
+    deployed = Path("/opt/otvpn-builder/.env")
+    return deployed if deployed.is_file() else HERE / ".env"
+
+
+def environment(path=None):
+    path = path if path is not None else environment_path()
     values = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -84,7 +96,8 @@ class Config:
     subscription_cache_ttl_sec: int = SUBSCRIPTION_CACHE_TTL
 
     @classmethod
-    def from_env(cls, path=HERE / ".env"):
+    def from_env(cls, path=None):
+        path = path if path is not None else environment_path()
         values = environment(path)
 
         def required(name):
@@ -208,17 +221,88 @@ class XuiPanel:
                 raise PanelError() from None
 
     def write_client(self, endpoint, payload):
+        return self.write_panel("/panel/api/clients/" + endpoint, payload)
+
+    def write_panel(self, path, payload):
         with self.lock:
             try:
                 if not len(self.cookies):
                     self.login()
-                csrf = self.request("/csrf-token").get("obj")
-                if not isinstance(csrf, str) or not csrf:
-                    raise PanelError()
-                response = self.request("/panel/api/clients/" + endpoint, json.dumps(payload).encode(),
+                try:
+                    csrf = self.request("/csrf-token").get("obj")
+                    if not isinstance(csrf, str) or not csrf:
+                        raise PanelError()
+                except HTTPError as error:
+                    error.close()
+                    if error.code not in {404, 405}:
+                        raise PanelError() from None
+                    csrf = None
+                response = self.request(path, json.dumps(payload).encode(),
                                         csrf, content_type="application/json")
                 if response.get("success") is not True:
                     raise PanelError()
+                return response
+            except HTTPError as error:
+                error.close()
+                if error.code in {404, 405}:
+                    raise PanelRouteMissing() from None
+                raise PanelError() from None
+            except (OSError, ValueError):
+                raise PanelError() from None
+
+    def provision_client(self, email, inbounds, *, existing=False):
+        ids = [row["id"] for row in inbounds]
+        try:
+            if existing:
+                self.write_client(quote(email, safe="") + "/attach", {"inboundIds": ids})
+            else:
+                flow = next((value for row in inbounds if (value := client_flow(row))), "")
+                self.write_client("add", {"client": new_client(email, flow), "inboundIds": ids})
+        except PanelRouteMissing:
+            sub_id = secrets.token_hex(12)
+            for inbound in inbounds:
+                client = new_client(email, client_flow(inbound), sub_id=sub_id)
+                self.write_panel("/panel/api/inbounds/addClient", {
+                    "id": inbound["id"], "settings": json.dumps({"clients": [client]}),
+                })
+
+    def delete_client(self, email):
+        try:
+            response = self.write_client("del/" + quote(email, safe=""), {})
+        except PanelRouteMissing:
+            failed = False
+            for inbound, client in panel_records(self.inbounds(), email):
+                protocol = inbound.get("protocol")
+                key = {"trojan": "password", "shadowsocks": "email"}.get(protocol, "id")
+                client_id = client.get(key)
+                if key == "id" and not client_id and protocol in {"hysteria", "hysteria2", "hy2"}:
+                    client_id = client.get("auth")
+                if type(inbound.get("id")) is not int or inbound["id"] <= 0 or not isinstance(client_id, str) or not client_id:
+                    failed = True
+                    continue
+                try:
+                    self.write_panel(f"/panel/api/inbounds/{inbound['id']}/delClient/{quote(client_id, safe='')}", {})
+                except PanelError:
+                    failed = True
+            if failed and any(panel_records(self.inbounds(), email)):
+                raise PanelError()
+        except PanelError:
+            if self.client_exists(email):
+                raise
+        else:
+            if any(row.get("nodePending") is True or row.get("deleteOutcome") == "pending"
+                   for row in (response, mapping(response.get("obj")))):
+                raise PanelError()
+        if any(panel_records(self.inbounds(), email)):
+            raise PanelError()
+
+    def client_exists(self, email):
+        with self.lock:
+            try:
+                response = self.request("/panel/api/clients/list")
+                if response.get("success") is not True or not isinstance(response.get("obj"), list):
+                    raise PanelError()
+                return any(mapping(row).get("email") == email for row in response["obj"])
             except HTTPError as error:
                 error.close()
                 raise PanelError() from None
@@ -232,6 +316,32 @@ def mapping(value):
 
 def object_field(value):
     return mapping(json.loads(value) if isinstance(value, str) and value else value)
+
+
+def panel_records(inbounds, email):
+    for inbound in inbounds:
+        if not isinstance(inbound, dict):
+            continue
+        clients = object_field(inbound.get("settings")).get("clients")
+        if isinstance(clients, list):
+            for client in clients:
+                if isinstance(client, dict) and client.get("email") == email:
+                    yield inbound, client
+
+
+def client_flow(inbound):
+    stream = object_field(inbound.get("streamSettings"))
+    if (inbound.get("protocol") == "vless" and inbound.get("disableFlow") is not True
+            and stream.get("network", "tcp") in {"tcp", "raw"}
+            and stream.get("security") in {"tls", "reality"}):
+        return "xtls-rprx-vision"
+    return ""
+
+
+def new_client(email, flow, *, sub_id=None):
+    return {"email": email, "id": str(uuid4()), "auth": secrets.token_urlsafe(24),
+            "password": secrets.token_urlsafe(24), "subId": sub_id or secrets.token_hex(12),
+            "security": "auto", "enable": True, "flow": flow}
 
 
 def strings(value):
@@ -539,8 +649,9 @@ def attachment(email):
     return f"attachment; filename=\"{fallback}.otvpn\"; filename*=UTF-8''{quote(stem + '.otvpn', safe='')}"
 
 
-def subscription_token(admin_token, email):
-    return hmac.digest(admin_token, email.encode("utf-8"), "sha256").hex()
+def subscription_token(admin_token, email, generation=0):
+    identity = f"{email}\0{generation}" if generation else email
+    return hmac.digest(admin_token, identity.encode("utf-8"), "sha256").hex()
 
 
 class BundleError(Exception):
@@ -584,7 +695,7 @@ class BundleSubscriptions:
                 active = {}
                 for client in clients:
                     email = client["email"]
-                    token = subscription_token(self.config.token, email)
+                    token = self.token(email)
                     active[token] = self.active.get(token) or SubscriptionEntry(email)
                     client["subscriptionToken"] = token
                 self.active = active
@@ -609,7 +720,7 @@ class BundleSubscriptions:
                 inbounds = snapshot[0]
         with self.lock:
             entry = self.active.get(token)
-            if entry is None or not self.allowed(entry.email):
+            if entry is None or not self.allowed(entry.email) or token != self.token(entry.email):
                 raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
             if entry.bundle is not None:
                 if self.clock() >= max(entry.expires, entry.retry_after):
@@ -617,7 +728,7 @@ class BundleSubscriptions:
                 return entry.bundle
             pending = self.schedule(token, entry, inbounds)
         bundle = pending.result()
-        if not self.allowed(entry.email):
+        if not self.allowed(entry.email) or token != self.token(entry.email):
             raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
         return bundle
 
@@ -670,7 +781,7 @@ class BundleSubscriptions:
 
     def build(self, email, password):
         inbounds, _ = self.refresh_clients()
-        token = subscription_token(self.config.token, email)
+        token = self.token(email)
         with self.lock:
             entry = self.active.get(token)
         links, extra = self.links(inbounds, email)
@@ -694,6 +805,9 @@ class BundleSubscriptions:
 
     def allowed(self, email):
         return not self.access or not self.access.blocked(email)
+
+    def token(self, email):
+        return subscription_token(self.config.token, email, self.access.token_generation(email) if self.access else 0)
 
     def collect(self, inbounds, email, sync_all):
         if not self.allowed(email):

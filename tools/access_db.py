@@ -44,6 +44,11 @@ class AccessDB:
                     old TEXT PRIMARY KEY, new TEXT NOT NULL UNIQUE, inbound_ids TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS retired_clients (email TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS revocations (
+                    email TEXT PRIMARY KEY, generation INTEGER NOT NULL,
+                    pending_username TEXT UNIQUE, blocked INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS provisioning (email TEXT PRIMARY KEY, tg_username TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
                 INSERT OR IGNORE INTO policy VALUES (1, 0);
                 CREATE TRIGGER IF NOT EXISTS user_created AFTER INSERT ON users
@@ -134,25 +139,66 @@ class AccessDB:
                           tg_user_id=COALESCE(users.tg_user_id,excluded.tg_user_id),
                           xui_client_email=excluded.xui_client_email, has_access=1, updated_at=CURRENT_TIMESTAMP""",
                        (name, telegram_id, email))
+            db.execute("UPDATE revocations SET blocked=0 WHERE email=? AND pending_username IS NULL", (email,))
+            db.execute("DELETE FROM provisioning WHERE email=? AND tg_username=?", (email, name))
 
-    def revoke(self, name):
+    def provisioning_owner(self, email):
+        with self.connection() as db:
+            row = db.execute("SELECT tg_username FROM provisioning WHERE email=?", (email,)).fetchone()
+            return row[0] if row else None
+
+    def begin_provisioning(self, name, email):
         with self.connection(True) as db:
-            db.execute("""INSERT INTO users VALUES (?, NULL, NULL, 0, CURRENT_TIMESTAMP)
-                          ON CONFLICT(tg_username) DO UPDATE SET has_access=0, updated_at=CURRENT_TIMESTAMP""",
+            db.execute("INSERT OR IGNORE INTO provisioning VALUES (?, ?)", (email, name))
+            db.execute("UPDATE policy SET revision=revision+1")
+
+    def begin_revoke(self, name):
+        name = username(name)
+        with self.connection(True) as db:
+            pending = db.execute("SELECT email FROM revocations WHERE pending_username=?", (name,)).fetchone()
+            user = db.execute("SELECT xui_client_email FROM users WHERE tg_username=?", (name,)).fetchone()
+            provisioning = db.execute("SELECT email FROM provisioning WHERE tg_username=?", (name,)).fetchone()
+            email = pending[0] if pending else (user[0] if user else None) or (provisioning[0] if provisioning else None)
+            if email and not pending:
+                db.execute("""INSERT INTO revocations VALUES (?,1,?,1)
+                              ON CONFLICT(email) DO UPDATE SET generation=generation+1,
+                              pending_username=excluded.pending_username, blocked=1""", (email, name))
+            db.execute("""INSERT INTO users VALUES (?,NULL,NULL,0,CURRENT_TIMESTAMP)
+                          ON CONFLICT(tg_username) DO UPDATE SET has_access=0, updated_at=CURRENT_TIMESTAMP""", (name,))
+            return email
+
+    def finish_revoke(self, name, email, complete):
+        with self.connection(True) as db:
+            db.execute("UPDATE users SET xui_client_email=NULL, updated_at=CURRENT_TIMESTAMP WHERE tg_username=?",
                        (username(name),))
+            db.execute("DELETE FROM provisioning WHERE email=?", (email,))
+            if complete:
+                db.execute("UPDATE revocations SET pending_username=NULL WHERE email=?", (email,))
+
+    def token_generation(self, email):
+        with self.connection() as db:
+            row = db.execute("SELECT generation FROM revocations WHERE email=?", (email,)).fetchone()
+            return row[0] if row else 0
+
+    def revocation_pending(self, name):
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM revocations WHERE pending_username=?", (username(name),)).fetchone() is not None
 
     def blocked(self, email):
         with self.connection() as db:
             return bool(db.execute("""SELECT 1 FROM users WHERE xui_client_email=? AND has_access=0
                                       UNION ALL SELECT 1 FROM renames WHERE old=? OR new=?
-                                      UNION ALL SELECT 1 FROM retired_clients WHERE email=? LIMIT 1""",
-                                   (email, email, email, email)).fetchone())
+                                      UNION ALL SELECT 1 FROM retired_clients WHERE email=?
+                                      UNION ALL SELECT 1 FROM revocations WHERE email=? AND blocked=1
+                                      UNION ALL SELECT 1 FROM provisioning WHERE email=? LIMIT 1""",
+                                   (email, email, email, email, email, email)).fetchone())
 
     def reserved(self, email):
         with self.connection() as db:
             return bool(db.execute("""SELECT 1 FROM renames WHERE old=? OR new=?
-                                      UNION ALL SELECT 1 FROM retired_clients WHERE email=? LIMIT 1""",
-                                   (email, email, email)).fetchone())
+                                      UNION ALL SELECT 1 FROM retired_clients WHERE email=?
+                                      UNION ALL SELECT 1 FROM revocations WHERE email=? AND pending_username IS NOT NULL LIMIT 1""",
+                                   (email, email, email, email)).fetchone())
 
     def rename_target(self, old):
         with self.connection() as db:
@@ -166,8 +212,10 @@ class AccessDB:
         with self.connection(True) as db:
             if db.execute("""SELECT 1 FROM users WHERE xui_client_email=?
                              UNION ALL SELECT 1 FROM renames WHERE new=? OR old=?
-                             UNION ALL SELECT 1 FROM retired_clients WHERE email=?""",
-                          (new, old, new, new)).fetchone():
+                             UNION ALL SELECT 1 FROM retired_clients WHERE email=?
+                             UNION ALL SELECT 1 FROM provisioning WHERE email IN (?,?)
+                             UNION ALL SELECT 1 FROM revocations WHERE email IN (?,?) AND pending_username IS NOT NULL""",
+                          (new, old, new, new, old, new, old, new)).fetchone():
                 raise ValueError("Имя уже занято или участвует в другом переименовании.")
             db.execute("INSERT INTO renames VALUES (?, ?, ?)", (old, new, inbound_ids))
 
@@ -176,6 +224,7 @@ class AccessDB:
             db.execute("UPDATE users SET xui_client_email=?, updated_at=CURRENT_TIMESTAMP WHERE xui_client_email=?",
                        (new, old))
             db.execute("INSERT OR IGNORE INTO retired_clients VALUES (?)", (old,))
+            db.execute("UPDATE revocations SET blocked=0 WHERE email=? AND pending_username IS NULL", (new,))
             db.execute("DELETE FROM renames WHERE old=? AND new=?", (old, new))
 
     def add_request(self, user_id, name, request_id, now, expires):
