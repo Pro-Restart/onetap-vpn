@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the OneTap VPN bundle builder and a token-protected 3x-ui integration."""
+"""Serve the Kyssnet bundle builder and a token-protected 3x-ui integration."""
 
 import base64
 import hmac
@@ -976,7 +976,7 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
             try:
                 headers = self.headers.get_all("X-Telegram-Init-Data", [])
                 if len(headers) != 1:
-                    raise WebAppError(HTTPStatus.UNAUTHORIZED, "Откройте OneTap VPN через Telegram.")
+                    raise WebAppError(HTTPStatus.UNAUTHORIZED, "Откройте Kyssnet через Telegram.")
                 user, admin, email = miniapp.identity(headers[0])
                 if route.startswith("admin/") and not admin:
                     raise WebAppError(HTTPStatus.FORBIDDEN, "Требуются права администратора.")

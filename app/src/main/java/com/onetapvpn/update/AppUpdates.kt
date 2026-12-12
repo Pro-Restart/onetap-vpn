@@ -25,12 +25,12 @@ internal data class AppRelease(
 
     fun apkFor(abis: Iterable<String>): ReleaseApk? {
         return abis.firstNotNullOfOrNull { abi ->
-            val name = when (abi) {
-                "arm64-v8a" -> "OneTapVPN-$tag.apk"
-                "armeabi-v7a" -> "OneTapVPN-$tag-armeabi-v7a.apk"
+            val suffix = when (abi) {
+                "arm64-v8a" -> ".apk"
+                "armeabi-v7a" -> "-armeabi-v7a.apk"
                 else -> return@firstNotNullOfOrNull null
             }
-            assets.firstOrNull { it.name == name }
+            APK_NAMES.firstNotNullOfOrNull { prefix -> assets.firstOrNull { it.name == "$prefix-$tag$suffix" } }
         }
     }
 }
@@ -104,10 +104,12 @@ private fun parseRelease(release: JsonObject, source: UpdateSource): AppRelease?
     }
 }
 
+private val APK_NAMES = listOf("Kyssnet", "OneTapVPN")
+
 private fun parseApk(element: JsonElement, tag: String, source: UpdateSource): ReleaseApk? {
     val asset = element as? JsonObject ?: return null
     val name = (asset["name"] as? JsonPrimitive)?.contentOrNull ?: return null
-    if (name != "OneTapVPN-$tag.apk" && name != "OneTapVPN-$tag-armeabi-v7a.apk") return null
+    if (APK_NAMES.none { name == "$it-$tag.apk" || name == "$it-$tag-armeabi-v7a.apk" }) return null
     val url = (asset["browser_download_url"] as? JsonPrimitive)?.contentOrNull ?: return null
     val uri = runCatching { URI(url) }.getOrNull() ?: return null
     if (uri.scheme != "https" || uri.rawAuthority != "github.com" ||

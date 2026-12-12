@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import android.net.VpnService
 import android.net.Uri
 import android.os.Bundle
@@ -31,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +52,10 @@ import com.onetapvpn.update.AppUpdateJob
 import com.onetapvpn.update.AppUpdates
 import com.onetapvpn.update.ReleaseCheck
 import com.onetapvpn.BuildConfig
+import com.onetapvpn.R
+import com.onetapvpn.parser.ExternalImport
+import com.onetapvpn.parser.parseExternalImport
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -75,10 +81,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private var connectFromTile by mutableStateOf(false)
+    private var externalImports by mutableIntStateOf(0)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         connectFromTile = consumeTileRequest(intent)
+        handleExternalImport(intent)
     }
 
     private val model by lazy { ViewModelProvider(this)[ConnectionViewModel::class.java] }
@@ -116,6 +124,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         connectFromTile = savedInstanceState == null && consumeTileRequest(intent)
+        if (savedInstanceState == null) handleExternalImport(intent)
         AppUpdateJob.schedule(applicationContext)
         RoscomRuleCache.refresh(applicationContext, AppBypassRepository.get(this).settings.value.sites.routing)
         setContent {
@@ -179,6 +188,9 @@ class MainActivity : ComponentActivity() {
             var updateResult by remember { mutableStateOf<ReleaseCheck?>(null) }
             var updateSource by remember { mutableStateOf(updates.source()) }
             var showUpdates by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(externalImports) {
+                if (externalImports != 0) showUpdates = false
+            }
             LaunchedEffect(updates, updateSource) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (true) {
@@ -309,20 +321,50 @@ class MainActivity : ComponentActivity() {
         screen.importSubscription(url, requestPassword = ::awaitBundlePassword, confirmHttp = ::awaitHttpConsent)
     }
 
-    private fun loadProfilesFrom(uri: Uri) {
+    private fun handleExternalImport(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        vkAuth = false
+        externalImports++
+        when (val input = parseExternalImport(uri.toString())) {
+            is ExternalImport.Subscription -> screen.importSubscription(input.url,
+                requestPassword = ::awaitBundlePassword, confirmHttp = ::awaitHttpConsent)
+            ExternalImport.Bundle -> loadProfilesFrom(uri, externalBundle = true)
+            null -> screen.message = "Не удалось открыть ссылку или файл .otvpn"
+        }
+    }
+
+    private fun loadProfilesFrom(uri: Uri, externalBundle: Boolean = false) {
         val resolver = applicationContext.contentResolver
         screen.import(
             bundleFile = {
-                val name = runCatching {
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                        if (it.moveToFirst()) it.getString(0) else null
-                    }
-                }.getOrNull() ?: uri.lastPathSegment
-                name?.endsWith(".otvpn", ignoreCase = true) == true
+                externalBundle || run {
+                    val name = runCatching {
+                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                            if (it.moveToFirst()) it.getString(0) else null
+                        }
+                    }.getOrNull() ?: uri.lastPathSegment
+                    name?.endsWith(".otvpn", ignoreCase = true) == true
+                }
             },
             requestPassword = ::awaitBundlePassword,
             confirmHttp = ::awaitHttpConsent
-        ) { resolver.openInputStream(uri) }
+        ) {
+            if (externalBundle && uri.scheme.equals("file", true)) openSharedBundle(uri)
+            else resolver.openInputStream(uri)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openSharedBundle(uri: Uri): java.io.InputStream? {
+        val path = uri.path ?: return null
+        val file = File(path).canonicalFile
+        val shared = Environment.getExternalStorageDirectory().canonicalFile.toPath()
+        val relative = if (file.toPath().startsWith(shared)) shared.relativize(file.toPath()) else return null
+        if (relative.getName(0).toString().equals("Android", ignoreCase = true) ||
+            !file.name.endsWith(".otvpn", ignoreCase = true)
+        ) return null
+        return file.inputStream()
     }
 
     private suspend fun awaitBundlePassword(retry: Boolean): CharArray? {
@@ -459,7 +501,7 @@ private fun MainScreen(
         containerColor = colors.background,
         topBar = {
             TopAppBar(
-                title = { Text("OneTap VPN", style = MaterialTheme.typography.titleMedium, maxLines = 1,
+                title = { Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
                 actions = {

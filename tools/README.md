@@ -1,4 +1,4 @@
-# Генератор бандлов .otvpn
+# Сервер и Telegram для Kyssnet
 
 Откройте [bundle-builder.html](bundle-builder.html) с диска, чтобы зашифровать готовый список ссылок или YAML локально. Для доступа к клиентам 3x-ui запускайте сервер и открывайте страницу через него.
 
@@ -35,7 +35,7 @@ CLI, генератор и бот читают `/opt/otvpn-builder/.env`, а п�
 
 Активные имена из панели должны состоять из латинских букв, цифр и символов `. _ @ -`. Синхронизация стартует при запуске генератора и повторяется каждые 60 секунд без перекрывающихся фоновых циклов. При сборке генератор сверяет активных клиентов на всех узлах параллельно и ждёт персональные ссылки выбранного пользователя. Если узел не отдал ссылку, API отвечает ошибкой. Отключение пользователя в панели не удаляет ранее созданные аккаунты с узлов.
 
-Для узла FreeTurn можно задать `displayName` как имя локации и `allowDirect: false`, если доступен только «Обход белых». Для таких профилей нужен OneTap VPN 1.0.2 или новее. В бандле сначала идут FreeTurn, затем TrustTunnel, профили из 3x-ui по возрастанию `subSortIndex` (или `sortOrder` / `sort`), затем по ID при равном приоритете, и общие ссылки из `EXTRA_LINKS_FILE`. Инбаунды с `excludeFromSub: true` исключаются. [Порядок подписок в 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/sub/service.go).
+Для узла FreeTurn можно задать `displayName` как имя локации и `allowDirect: false`, если доступен только «Обход белых». В бандле сначала идут FreeTurn, затем TrustTunnel, профили из 3x-ui по возрастанию `subSortIndex` (или `sortOrder` / `sort`), затем по ID при равном приоритете, и общие ссылки из `EXTRA_LINKS_FILE`. Инбаунды с `excludeFromSub: true` исключаются. [Порядок подписок в 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/sub/service.go).
 
 ## systemd
 
@@ -43,7 +43,7 @@ CLI, генератор и бот читают `/opt/otvpn-builder/.env`, а п�
 
 ```ini
 [Unit]
-Description=OneTap VPN bundle generator
+Description=Kyssnet bundle generator
 After=network-online.target
 Wants=network-online.target
 
@@ -94,7 +94,7 @@ CLI без аргументов открывает меню. Эти же дей�
 
 Новый клиент добавляется ко всем включённым инбаундам с `excludeFromSub != true`, затем синхронизируется с удалёнными узлами. Для общего клиента на нескольких инбаундах используйте 3x-ui с `POST /panel/api/clients/add`. Если этого API нет, генератор использует `POST /panel/api/inbounds/addClient` для каждого инбаунда. Некоторые старые версии, включая v2.8.11, отклоняют повторный email на другом инбаунде и удаление последнего клиента через прежний API. В таком случае команда сообщает о незавершённой операции. [Актуальный API 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/web/controller/client.go#L277-L339) · [Ограничения API v2.8.11](https://github.com/MHSanaei/3x-ui/blob/v2.8.11/web/service/inbound.go#L580-L620).
 
-`revoke` блокирует выдачу сразу, затем удаляет клиента из всех инбаундов, вызывает `client-remove` на FreeTurn и атомарно удаляет секцию учётных данных TrustTunnel с перезагрузкой. При частичном сбое повторите ту же команду. CLI завершится с ненулевым кодом, а бот перечислит сервисы, где удаление не подтверждено. SQLite хранит задачу на повтор, даже если локальная привязка уже очищена. После повторной выдачи доступа действует новый URL. Общие профили из `EXTRA_LINKS_FILE` принадлежат отдельным учётным записям. [Удаление в 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/web/controller/client.go#L342-L417) · [Команда FreeTurn client-remove](https://github.com/hackdiaz-dev/free-turn-proxy/blob/f254ba7ba83985fd30452254fc314df9b096dac9/scripts/install.sh#L1298-L1306).
+`revoke` блокирует выдачу сразу, затем удаляет клиента из всех инбаундов, вызывает `client-remove` на FreeTurn и атомарно удаляет секцию учётных данных TrustTunnel с перезагрузкой. Запись пользователя физически удаляется из `users`. При частичном сбое отдельный журнал сохраняет задачу на повтор. CLI завершится с ненулевым кодом, а бот перечислит сервисы, где удаление не подтверждено. После повторного `grant` создаётся новая запись, а подписка получает новый URL. Общие профили из `EXTRA_LINKS_FILE` принадлежат отдельным учётным записям. [Удаление в 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/web/controller/client.go#L342-L417) · [Команда FreeTurn client-remove](https://github.com/hackdiaz-dev/free-turn-proxy/blob/f254ba7ba83985fd30452254fc314df9b096dac9/scripts/install.sh#L1298-L1306).
 
 Для `rename` нужен актуальный API 3x-ui. FreeTurn создаёт новый ключ клиента, а TrustTunnel сохраняет пароль. При сбое повторите ту же команду. Бот выдаёт новый URL после завершения переименования.
 
@@ -104,7 +104,7 @@ CLI без аргументов открывает меню. Эти же дей�
 
 ```ini
 [Unit]
-Description=OneTap VPN Telegram delivery
+Description=Kyssnet Telegram delivery
 After=network-online.target onetap-bundle.service
 Wants=network-online.target onetap-bundle.service
 
@@ -146,7 +146,9 @@ handle_path /api_v3/keygen/* {
 
 Открывайте `https://<ваш-домен>/api_v3/keygen/`. В показанном режиме Caddy завершает HTTPS, Python слушает только IPv4 loopback.
 
-Для Mini App задайте одинаковые `TG_BOT_TOKEN`, `PUBLIC_SUB_BASE_URL` и `ACCESS_DB_PATH` в службах бота и генератора. `PUBLIC_SUB_BASE_URL` должен включать внешний префикс, например `https://vpn.example.com/api_v3/keygen`. После обновления файлов перезапустите обе службы. В Telegram отправьте боту `/start` и нажмите «Открыть OneTap VPN» либо используйте кнопку меню. Страница открывается по `/api_v3/keygen/webapp/`, запросы идут под `/api_v3/keygen/webapp/api/`.
+Для Mini App задайте одинаковые `TG_BOT_TOKEN`, `PUBLIC_SUB_BASE_URL` и `ACCESS_DB_PATH` в службах бота и генератора. `PUBLIC_SUB_BASE_URL` должен включать внешний префикс, например `https://vpn.example.com/api_v3/keygen`. После обновления файлов перезапустите обе службы. В Telegram отправьте боту `/start` и нажмите кнопку Kyssnet или используйте меню бота. Страница открывается по `/api_v3/keygen/webapp/`, запросы идут под `/api_v3/keygen/webapp/api/`.
+
+Кнопка «🚀 Открыть в Kyssnet» в чате открывает Mini App. В Mini App одноимённая кнопка передаёт персональную ссылку Android через `kyssnet://import?url=...`. В чате Telegram разрешает для URL-кнопок только HTTP и `tg://`, поэтому собственная схема используется на странице Mini App. Если клиент ограничивает открытие схемы, скопируйте URL или скачайте `.otvpn` и откройте его в Android. [Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton).
 
 API проверяет подписанные Telegram данные из заголовка `X-Telegram-Init-Data` и принимает их в течение 24 часов. После истечения срока откройте Mini App снова. Mini App показывает доступ к подписке, а сводка узлов — результат последней синхронизации, если она была. Запрос доступа приходит администраторам в чат с кнопками одобрения и отказа. Учётные данные бота и заголовок авторизации не должны попадать в журналы прокси. [Проверка Telegram initData](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app).
 
@@ -156,7 +158,7 @@ API проверяет подписанные Telegram данные из заг�
 
 ## Совместимость и тесты
 
-Экспорт использует локальные поля inbound и настроенный публичный хост. Он не разворачивает правила дополнительных хостов панели. Экспортируются VLESS, Hysteria2, Trojan и VMess. Поддержка конкретной ссылки зависит от импортера. Текущий OneTap VPN пропускает Trojan, VMess и VLESS XHTTP.
+Экспорт использует локальные поля inbound и настроенный публичный хост. Он не разворачивает правила дополнительных хостов панели. Экспортируются VLESS, включая Reality, XHTTP и gRPC, Hysteria2, Trojan и VMess. Android-клиент Kyssnet импортирует VLESS Reality/gRPC, Hysteria2, Mieru, TrustTunnel и FreeTurn. Trojan, VMess и VLESS XHTTP в этой версии доступны на стороне генератора.
 
 Реализация API сверена с 3x-ui на коммите `ed2edf6`. [Вход и CSRF](https://github.com/MHSanaei/3x-ui/blob/ed2edf65709e27be4d315d9cbbfd52c794f71ae2/internal/web/controller/index.go#L89) · [Список inbound](https://github.com/MHSanaei/3x-ui/blob/ed2edf65709e27be4d315d9cbbfd52c794f71ae2/internal/web/controller/inbound.go#L182) · [Форматы ссылок](https://github.com/MHSanaei/3x-ui/blob/ed2edf65709e27be4d315d9cbbfd52c794f71ae2/internal/sub/service.go#L1344).
 

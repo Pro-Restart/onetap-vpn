@@ -1,4 +1,4 @@
-name: Build signed OneTap VPN release
+name: Build signed Kyssnet release
 
 on:
   push:
@@ -165,22 +165,26 @@ jobs:
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           for abi in arm64-v8a armeabi-v7a; do
             input="$RUNNER_TEMP/release-apks/app-$abi-release.apk"
-            name="OneTapVPN-$RELEASE_TAG.apk"
+            suffix=".apk"
             if [[ "$abi" == armeabi-v7a ]]; then
-              name="OneTapVPN-$RELEASE_TAG-$abi.apk"
+              suffix="-$abi.apk"
             fi
+            name="Kyssnet-$RELEASE_TAG$suffix"
             "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$RELEASE_KEY_ALIAS" \
               --ks-pass env:RELEASE_STORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD \
               --out "$name" "$input"
             "$tools/apksigner" verify --verbose "$name"
             "$tools/zipalign" -c -P 16 -v 4 "$name"
+            # Installed apps through 1.0.6 look up only the original asset names.
+            cp -- "$name" "OneTapVPN-$RELEASE_TAG$suffix"
           done
 
       - name: Publish APKs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          apks=("OneTapVPN-$RELEASE_TAG.apk" "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk")
+          apks=("Kyssnet-$RELEASE_TAG.apk" "Kyssnet-$RELEASE_TAG-armeabi-v7a.apk"
+                "OneTapVPN-$RELEASE_TAG.apk" "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk")
           release=(--repo "$GITHUB_REPOSITORY")
           if ! draft=$(gh release view "$RELEASE_TAG" "${release[@]}" --json isDraft --jq .isDraft); then
             gh release create "$RELEASE_TAG" "${release[@]}" --verify-tag --draft \

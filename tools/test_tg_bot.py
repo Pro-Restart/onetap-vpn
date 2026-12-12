@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import urlopen
+from uuid import uuid4
 
 from access_db import AccessDB, username
 from admin_cli import AdminOperations, IncompleteRevoke, main as admin_cli
@@ -41,7 +42,7 @@ class Panel:
             self.changes.append("add")
         for row in inbounds:
             settings = json.loads(row["settings"])
-            settings["clients"].append({"enable": True, "email": email, "id": UUID, "auth": "sample-auth"})
+            settings["clients"].append({"enable": True, "email": email, "id": str(uuid4()), "auth": str(uuid4())})
             row["settings"] = json.dumps(settings)
 
     def delete_client(self, email):
@@ -119,8 +120,7 @@ class TelegramBotTest(unittest.TestCase):
             self.assertEqual(self.db.user("newuser")["xui_client_email"], "new-client")
             self.assertEqual(admin_cli(["revoke", "@newuser"]), 0)
             self.assertEqual(admin_cli(["admin-remove", "@owner"]), 0)
-        self.assertFalse(self.db.user("newuser")["has_access"])
-        self.assertIsNone(self.db.user("newuser")["xui_client_email"])
+        self.assertIsNone(self.db.user("newuser"))
         self.assertEqual(panel.changes, ["add", "update/newuser", "delete"])
         self.assertFalse(self.db.admins())
 
@@ -196,20 +196,25 @@ class TelegramBotTest(unittest.TestCase):
         subscriptions = BundleSubscriptions(config, panel, access=self.db)
         self.addCleanup(subscriptions.executor.shutdown)
         operations.grant("alice")
+        self.assertEqual(self.db.authenticate(202, "alice"), (False, "alice"))
+        old_profiles = personal_links(panel.rows, "alice", config.host)
         old_token = subscriptions.token("alice")
         self.assertTrue(subscriptions.get(old_token).startswith(b"OTVPN1"))
         with self.assertRaisesRegex(IncompleteRevoke, "FreeTurn"):
             operations.revoke("alice")
         self.assertEqual(calls, [("freeturn", "alice"), ("trusttunnel", "alice")])
-        self.assertFalse(self.db.user("alice")["has_access"])
-        self.assertIsNone(self.db.user("alice")["xui_client_email"])
+        self.assertIsNone(self.db.user("alice"))
         self.assertTrue(self.db.blocked("alice"))
         self.assertNotIn("alice", {item["email"] for item in client_list(panel.rows)})
         with self.assertRaises(ValueError):
             operations.grant("alice")
         fail[0] = False
         operations.revoke("alice")
+        self.assertIsNone(self.db.user("alice"))
         operations.grant("alice")
+        self.assertIsNone(self.db.user("alice")["tg_user_id"])
+        self.assertTrue(self.db.user("alice")["has_access"])
+        self.assertNotEqual(old_profiles, personal_links(panel.rows, "alice", config.host))
         new_token = subscriptions.token("alice")
         self.assertNotEqual(old_token, new_token)
         with self.assertRaises(BundleError):

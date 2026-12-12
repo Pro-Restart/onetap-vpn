@@ -102,9 +102,8 @@ class MiniApp:
         try:
             user = verify_init_data(raw, self.bot_token)
         except ValueError:
-            raise WebAppError(HTTPStatus.UNAUTHORIZED, "Откройте OneTap VPN заново через Telegram.") from None
+            raise WebAppError(HTTPStatus.UNAUTHORIZED, "Откройте Kyssnet заново через Telegram.") from None
         admin, email = self.db.authenticate(user.id, user.username)
-        self.db.register_telegram(user.id, user.username)
         if email and not self.subscriptions.allowed(email):
             email = None
         return user, admin, email
@@ -178,6 +177,9 @@ class MiniApp:
         users = [{"username": row["tg_username"], "clientEmail": row["xui_client_email"],
                   "revokePending": row["tg_username"] in pending,
                   "hasAccess": bool(row["has_access"]), "updatedAt": row["updated_at"]} for row in rows]
+        visible = {user["username"] for user in users}
+        users.extend({"username": name, "clientEmail": None, "revokePending": True,
+                      "hasAccess": False, "updatedAt": None} for name in sorted(pending - visible))
         return {"users": users, "freeClients": free, "nodes": self.subscriptions.node_status(), "panel": panel}
 
     def mutate(self, action, body):

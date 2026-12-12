@@ -118,13 +118,6 @@ class AccessDB:
         with self.connection() as db:
             return db.execute("SELECT * FROM admins ORDER BY tg_username").fetchall()
 
-    def register_telegram(self, telegram_id, name):
-        if not valid_id(telegram_id) or name is None:
-            return
-        with self.connection(True) as db:
-            db.execute("INSERT OR IGNORE INTO users VALUES (?, ?, NULL, 0, CURRENT_TIMESTAMP)",
-                       (username(name), telegram_id))
-
     def users(self):
         with self.connection() as db:
             return db.execute("SELECT * FROM users ORDER BY tg_username").fetchall()
@@ -170,17 +163,19 @@ class AccessDB:
                 db.execute("""INSERT INTO revocations VALUES (?,1,?,1)
                               ON CONFLICT(email) DO UPDATE SET generation=generation+1,
                               pending_username=excluded.pending_username, blocked=1""", (email, name))
-            db.execute("""INSERT INTO users VALUES (?,NULL,NULL,0,CURRENT_TIMESTAMP)
-                          ON CONFLICT(tg_username) DO UPDATE SET has_access=0, updated_at=CURRENT_TIMESTAMP""", (name,))
+            if email:
+                db.execute("UPDATE users SET has_access=0, updated_at=CURRENT_TIMESTAMP WHERE tg_username=?", (name,))
+            else:
+                db.execute("DELETE FROM users WHERE tg_username=?", (name,))
             return email
 
     def finish_revoke(self, name, email, complete):
         with self.connection(True) as db:
-            db.execute("UPDATE users SET xui_client_email=NULL, updated_at=CURRENT_TIMESTAMP WHERE tg_username=?",
-                       (username(name),))
+            db.execute("DELETE FROM users WHERE tg_username=?", (username(name),))
             db.execute("DELETE FROM provisioning WHERE email=?", (email,))
             if complete:
                 db.execute("UPDATE revocations SET pending_username=NULL WHERE email=?", (email,))
+            db.execute("UPDATE policy SET revision=revision+1")
 
     def token_generation(self, email):
         with self.connection() as db:

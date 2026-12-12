@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AppUpdatesTest {
+    @Test fun prefersKyssnetAssetAndStillAcceptsOlderAssetNames() {
+        val tag = "v1.0.7"
+        val legacy = requireNotNull(parseAppRelease(response(tag)))
+        val branded = requireNotNull(parseAppRelease(response(tag).replace("OneTapVPN-", "Kyssnet-")))
+        val both = legacy.copy(assets = legacy.assets + branded.assets)
+        assertEquals("Kyssnet-$tag.apk", both.apkFor(listOf("arm64-v8a"))?.name)
+        assertEquals("Kyssnet-$tag-armeabi-v7a.apk", both.apkFor(listOf("armeabi-v7a"))?.name)
+        assertEquals("OneTapVPN-$tag.apk", legacy.apkFor(listOf("arm64-v8a"))?.name)
+    }
+
     @Test fun forksArePublicSortedByPushTimeAndAvailableFromMemory() {
         var requests = 0
         var fail = false

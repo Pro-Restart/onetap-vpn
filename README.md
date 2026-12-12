@@ -1,112 +1,42 @@
-# OneTap VPN — статус после разбора и исправлений
+# Kyssnet
 
-## Что было исправлено в этой версии
+Kyssnet — мультипротокольный VPN-клиент для Android 8.0 и новее. Приложение импортирует подписки, хранит профили в зашифрованном каталоге и переключает серверы с главного экрана, из уведомления или плитки быстрых настроек. Релизные APK выходят для `arm64-v8a` и `armeabi-v7a`. [Последний релиз](https://github.com/Pro-Restart/onetap-vpn/releases/latest).
 
-### 1. LinkParser — баг с распознаванием ссылок
-В предыдущей сборке `detect()` был написан как цепочка `if/else if`, где при
-УДАЧНОМ совпадении почти всех протоколов (vless/vmess/trojan/ss/ssr/hysteria*/
-tuic/wg/amnezia) код по ошибке прыгал туда же, куда и при полном
-несовпадении — то есть возвращал `null`. Реально работала только ветка
-`tt://`. Найдено дизассемблированием байткода `classes6.dex` (метод
-`LinkParser.detect`) — см. историю анализа.
+## Протоколы
 
-Исправлено: переписано через `when`, где каждая ветка сразу возвращает
-готовый профиль — структурно невозможно перепутать местами.
+| Движок | Форматы в Android |
+| --- | --- |
+| Mihomo | VLESS с Reality и транспортом gRPC, WS или TCP, Hysteria2 и Mieru. Импорт из URI и Clash/Mihomo YAML. |
+| WireGuard | Стандартные текстовые конфигурации `[Interface]` / `[Peer]`. |
+| TrustTunnel | Ссылки `tt://`, официальный Android SDK TrustTunnel из GitHub Packages. |
+| FreeTurn SDK | `freeturn://`. «WireGuard · Самый быстрый» работает напрямую. «Обход белых» работает через VK и требует активную сессию VK. |
 
-### 2. Подключение не устанавливалось
-Причина: `libtrusttunnel_android.so` не была подключена как нативная
-библиотека в проект, а `TrustTunnelEngine.connect()` был заглушкой,
-бросающей `IllegalStateException` сразу при вызове (подтверждено —
-байткод метода начинается с `new-instance IllegalStateException`).
-Кроме того, ни в одном месте кода не вызывался
-`VpnService.Builder().establish()` — то есть даже при рабочем движке
-TUN-интерфейс не создавался.
+Серверный генератор также умеет экспортировать VLESS XHTTP, Trojan и VMess из 3x-ui. Android-импорт этих форматов пока не реализован.
 
-Исправлено:
-- `libtrusttunnel_android.so` (arm64-v8a) добавлена в `jniLibs/`
-- Написан класс `com.adguard.trusttunnel.VpnClient` с точными сигнатурами
-  методов, извлечёнными из `classes.dex` оригинального TrustTunnel-приложения
-  (см. `vpn/trusttunnel/TrustTunnelNative.kt`)
-- `TrustTunnelEngine` теперь реально создаёт TUN через
-  `VpnService.Builder().establish()` и передаёт дескриптор в нативный движок
+В «Правилах маршрутизации» можно исключать приложения, настраивать прямые, проксируемые и блокируемые домены и менять DNS. Набор правил для сайтов и поддержка исключений зависят от движка. Основной экран показывает задержку и скорость активного туннеля.
 
-## Статус по протоколам после исправлений
+## Импорт и обновления
 
-| Протокол | Статус |
-|---|---|
-| **TrustTunnel** | Должен заработать — полная реализация на основе реверс-инжиниринга. Требует проверки на реальном сервере (адресация TUN — `10.64.0.2/32`, full-tunnel маршрут — **предположение**, не вычитано из оригинального кода, см. комментарии в `TrustTunnelEngine.kt`) |
-| **AmneziaWG** | Работает для конфигов в виде текста `[Interface]/[Peer]`. Компактные ссылки `wg://`/`amnezia://` — **не реализовано**, требуют отдельного реверса формата кодирования |
-| **Mihomo** | VLESS Reality, Hysteria2 и Mieru из URI и Clash/Mihomo YAML. Для подключения требуется `app/libs/mihomo.aar`. |
-| **FreeTurn** | Direct и VK Relay доступны для приёмки в debug-сборке на ARM. |
+- Откройте `.otvpn` из Telegram через системное меню Android или загрузите его кнопкой «Загрузить файл». Импорт также принимает текстовые списки, ссылки на подписки, Base64 и Clash/Mihomo YAML.
+- Кнопка «🚀 Открыть в Kyssnet» в Telegram Mini App передаёт ссылку через `kyssnet://import?url=...`. Схема `otvpn://import?url=...` тоже поддерживается. Вложенный URL нужно закодировать, например `kyssnet://import?url=https%3A%2F%2Fexample.com%2Fconfig.otvpn`. Действие «↻ Обновить» использует сохранённый URL.
+- В меню «Обновления» можно выбрать основной репозиторий, публичный форк из GitHub или указать репозиторий вручную. Пререлизы включаются отдельно. Установка требует совпадения подписи приложения.
 
-## FreeTurn
+Формат `OTVPN1` остаётся совместимым со старыми бандлами. Содержимое расшифровывается в памяти. Для конфиденциальной передачи файла задайте отдельный пароль. [Формат бандла](tools/design.md).
 
-Режимы «WireGuard · Самый быстрый» и «Обход белых» доступны в Debug и Release для `arm64-v8a` и `armeabi-v7a`. Для «Обхода белых» требуется VK-сессия. Откройте «VK» в меню, чтобы войти или импортировать cookies своего аккаунта. Для сброса остановите туннель и выберите «Выйти из аккаунта».
+## Сервер и Telegram
 
-При сборке Gradle загружает официальный `freeturn.aar` и сверяет SHA-256 с `app/build.gradle.kts`. Для офлайн-сборки положите AAR закреплённой версии в `app/build/freeturn/<версия>/freeturn.aar`. [Ядро FreeTurn](https://github.com/hackdiaz-dev/free-turn-proxy) · [Android-референс](https://github.com/hackdiaz-dev/turn-proxy-android)
+[Генератор и инструкции по развёртыванию](tools/README.md) описывают локальный редактор, синхронизацию пользователей и персональные подписки. Генератор добавляет в бандл FreeTurn, TrustTunnel, инбаунды 3x-ui в порядке `subSortIndex` и общие ссылки. Утилита `admin_cli.py`, бот и Mini App используют общую SQLite-базу. Администратор может выдать доступ, переименовать клиента или удалить его записи с настроенных серверов.
 
-FreeTurn запускает ядро в отдельном процессе. Перед переключением OneTap запрашивает остановку и ждёт подтверждения завершения процесса. Профиль `freeturn://` требует версию, провайдера и `peer`. Для подключения обоих режимов нужен WG/AWG-конфиг. Для Relay также нужен звонок ВК. Если `vk` или `wg` отсутствуют, приложение предложит ввести их перед подключением. Одна ссылка на звонок профиля не создаёт.
+## Сборка и выпуск
 
-### Сборка с Mihomo
-
-Workflow `Build Mihomo Android AAR` публикует `mihomo.aar` и его SHA-256. После проверки суммы положите AAR в `app/libs/mihomo.aar`. Для категорий RoscomVPN нужен AAR, собранный из моста с поддержкой файловых MRS. При старом AAR, пустом или повреждённом кэше приложение использует встроенные правила. Файлы запрашиваются в фоне и применяются при следующем подключении.
-
-## Важно перед тестированием
-
-1. **Только arm64-v8a.** Библиотека TrustTunnel извлечена только под эту
-   архитектуру — на устройствах с другим ABI работать не будет, пока не
-   достанете остальные ABI (armeabi-v7a/x86_64) из оригинального APK.
-
-2. **Адресация TUN для TrustTunnel — предположение.** В `TrustTunnelEngine.kt`
-   используются общепринятые значения (10.64.0.2/32, full-tunnel, DNS
-   1.1.1.1/8.8.8.8), а не вычитанная из `VpnServiceConfig.parseToml()` схема —
-   это заняло бы отдельный цикл реверса TOML-конфига. Если подключение
-   не пойдёт — первым делом смотрите `onConnectionInfo` в логах (Logcat,
-   тег `TrustTunnelEngine`), там должна быть диагностика от самой библиотеки.
-
-3. **verifyCertificate сейчас всегда возвращает true** — это TODO по
-   безопасности, а не финальное решение. Стоит доработать перед реальным
-   использованием.
-
-## Структура
-
-```
-app/src/main/java/com/onetapvpn/
-├── model/Models.kt              — Engine enum, ServerProfile
-├── parser/LinkParser.kt         — исправленный парсер ссылок
-├── vpn/trusttunnel/
-│   └── TrustTunnelNative.kt     — воссозданный JNI-мост (package
-│                                   com.adguard.trusttunnel — совпадает
-│                                   с оригиналом, это обязательно для JNI)
-├── engine/
-│   ├── VpnEngine.kt             — общий интерфейс
-│   ├── TrustTunnelEngine.kt     — рабочая реализация
-│   ├── AmneziaWgEngine.kt       — официальный WireGuard-android
-│   ├── XraySingboxEngine.kt     — честная заглушка
-│   ├── FreeTurnEngine.kt        — состояния FreeTurn и подтверждение остановки
-│   ├── FreeTurnWorkerService.kt — ядро FreeTurn в отдельном процессе
-│   └── AppVpnService.kt         — исправленный VpnService
-├── dispatcher/EngineDispatcher.kt
-└── ui/MainActivity.kt           — добавлен обязательный VpnService.prepare()
-```
-
-### Подписанный выпуск
-
-`./gradlew assembleRelease` собирает отдельные файлы `app-arm64-v8a-release.apk` и `app-armeabi-v7a-release.apk` в `app/build/outputs/apk/release/`. Для современных ARM-смартфонов выбирайте `arm64-v8a`, для 32-битных ARM-устройств — `armeabi-v7a`. Без внешнего ключа локальная сборка создаёт и переиспользует отдельный ключ в Gradle User Home. Для подписи постоянным ключом доступны `keystore.properties` (storeFile, storePassword, keyAlias, keyPassword) или переменные `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`. Обновление установленного APK требует той же подписи.
-
-Workflow **Build signed OneTap VPN release** запускается при пуше тега vX.Y.Z, вручную для существующего тега или по вызову из workflow обновления SDK. В GitHub Secrets задаются `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`, `GPR_USER` и `GPR_KEY`. Workflow собирает мост Mihomo, проверяет изоляцию и подпись, затем публикует в Releases `OneTapVPN-<tag>.apk` для ARM64 и `OneTapVPN-<tag>-armeabi-v7a.apk` для 32-битных ARM-устройств.
-
-Workflow **Update Android SDK** проверяет стабильный Android-релиз по расписанию и вручную на `main`. Если Android-релиз публикует только APK, workflow берёт AAR той версии ядра, которая закреплена в исходниках этого тега. После проверки SHA-256, изоляции, JVM-тестов и релизной сборки он атомарно отправляет в `main` коммит с увеличенными `versionCode` и патч-версией и аннотированный тег. Затем он напрямую вызывает **Build signed OneTap VPN release**. Ключ публикации передаётся только этапу подписи. Правила защиты `main` и тегов должны разрешать пуш токену Actions. При сбое проверки кандидата workflow обновляет Issue с меткой `sdk-update-failed` и ссылкой на запуск.
-
-Чтобы установить следующий выпуск на телефоне, откройте «Меню → Обновления» и нажмите «Скачать и установить». Приложение подберёт APK, а Android запросит подтверждение установки и, при необходимости, разрешение на установку из этого источника.
-
-### Файлы конфигурации .otvpn
-
-На ПК откройте [локальный генератор](tools/bundle-builder.html) в браузере или установите зависимости CLI командой `python -m pip install -r tools/requirements.txt`. Бандл создаётся локально.
+Соберите или скачайте артефакт `mihomo.aar` из workflow **Build Mihomo Android AAR**, проверьте SHA-256 и поместите его в `app/libs/`. Gradle загружает закреплённый FreeTurn AAR с проверкой SHA-256. TrustTunnel SDK берётся из GitHub Packages, для него используются `gpr.user` / `gpr.key` или `GPR_USER` / `GPR_KEY`. Название пакета приложения — `com.onetapvpn`.
 
 ```sh
-python tools/build_bundle.py profiles.txt --output config.otvpn
-python tools/build_bundle.py profiles.txt --password --output private.otvpn
+./gradlew testDebugUnitTest
+./gradlew assembleRelease
+python -m unittest discover -s tools
 ```
 
-Для импорта выберите «Загрузить файл» в приложении. Общий ключ позволяет открыть файл в один тап, а для защиты содержимого используйте пользовательский пароль. [Формат OTVPN1](tools/design.md).
+Workflow **Build signed Kyssnet release** запускается по тегу `vX.Y.Z` и публикует подписанные `Kyssnet-<tag>.apk` и `Kyssnet-<tag>-armeabi-v7a.apk`. Релиз также содержит идентичные APK под именем `OneTapVPN-…`, чтобы встроенный апдейтер в версиях до 1.0.6 включительно увидел обновление. Ключ и пароль подписи задаются в GitHub Secrets. Для локальной сборки можно использовать свой `keystore.properties` или переменные подписи из `app/build.gradle.kts`.
+
+Workflow **Update Android SDK** проверяет стабильный релиз FreeTurn по расписанию и вручную. Он проверяет AAR и изоляцию SDK, прогоняет тесты и сборку, затем обновляет версию приложения, пушит коммит и тег и вызывает workflow публикации. При сбое создаётся или обновляется Issue с меткой `sdk-update-failed`. Правила защиты ветки и тегов должны разрешать такой пуш токену Actions.

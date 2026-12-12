@@ -53,7 +53,7 @@ private class MihomoSession(
                 if (cancelled || !isAttached()) throw CancellationException()
                 checked("Не удалось запустить VPN.") {
                     val fd = vpn.Builder()
-                        .setSession("OneTap VPN")
+                        .setSession(vpn.getString(com.onetapvpn.R.string.app_name))
                         .setMtu(MihomoProfiles.MTU)
                         .addAddress(MihomoProfiles.TUN_ADDRESS, 30)
                         .addRoute("0.0.0.0", 0)

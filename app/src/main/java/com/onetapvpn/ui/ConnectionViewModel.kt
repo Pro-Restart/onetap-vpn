@@ -174,6 +174,10 @@ internal class ConnectionScreenState(
         requestPassword: (suspend (Boolean) -> CharArray?)? = null,
         confirmHttp: (suspend () -> Boolean)? = null
     ) {
+        if (loadingCatalog) {
+            storageOperations.trySend { importSubscription(url, httpConfirmed, requestPassword, confirmHttp) }
+            return
+        }
         if (!canChangeCatalog) return
         runImport("Не удалось загрузить подписку", subscription = true) {
             subscriptionImporter.load(

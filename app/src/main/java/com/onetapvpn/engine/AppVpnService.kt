@@ -1,5 +1,7 @@
 package com.onetapvpn.engine
 
+import com.onetapvpn.R
+
 import android.app.Notification
 import com.onetapvpn.routing.AppBypassRepository
 import com.onetapvpn.routing.RoscomRuleCache
@@ -240,13 +242,13 @@ class AppVpnService : VpnService() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
-                CHANNEL_ID, "OneTap VPN", NotificationManager.IMPORTANCE_LOW
+                CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(text: String, attemptId: Long? = null, title: String = "OneTap VPN"): Notification {
+    private fun buildNotification(text: String, attemptId: Long? = null, title: String = getString(R.string.app_name)): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
@@ -303,7 +305,7 @@ class AppVpnService : VpnService() {
         val notification = buildNotification(
             status,
             state.attemptId.takeIf { state.canDisconnect },
-            state.label ?: "OneTap VPN"
+            state.label ?: getString(R.string.app_name)
         )
         try {
             manager?.notify(NOTIFICATION_ID, notification)

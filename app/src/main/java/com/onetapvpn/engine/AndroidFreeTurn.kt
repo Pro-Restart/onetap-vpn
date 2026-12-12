@@ -110,7 +110,7 @@ private class TunSettings(val addresses: String, val routes: String, val dns: St
     fun establish(host: AppVpnService): ParcelFileDescriptor {
         if (VpnService.prepare(host) != null) throw FreeTurnFailure(FreeTurnError.PERMISSION)
         try {
-            val builder = host.Builder().setSession("OneTap VPN").setMtu(mtu)
+            val builder = host.Builder().setSession(host.getString(com.onetapvpn.R.string.app_name)).setMtu(mtu)
             prefixes(addresses, builder::addAddress)
             prefixes(routes, builder::addRoute)
             dns.split(',').filter(String::isNotEmpty).forEach(builder::addDnsServer)

@@ -103,7 +103,7 @@ class BundleServerTest(unittest.TestCase):
             self.addCleanup(subscriptions.executor.shutdown)
             operations = SimpleNamespace(
                 grant=lambda name, email: (mutations.append(("grant", name, email)), db.grant(name, email)),
-                revoke=lambda name: (mutations.append(("revoke", name)), db.begin_revoke(name)),
+                revoke=lambda name: (mutations.append(("revoke", name)), db.finish_revoke(name, db.begin_revoke(name), True)),
                 rename=lambda old, new: mutations.append(("rename", old, new)),
             )
             webapp = MiniApp(db, subscriptions, operations, bot_token=bot_token,
@@ -146,7 +146,7 @@ class BundleServerTest(unittest.TestCase):
                     self.assertFalse(me["hasAccess"])
                     self.assertIsNone(me["subscriptionUrl"])
                     self.assertEqual(me["contactUrl"], "https://t.me/owner")
-                self.assertEqual(db.user("alice")["tg_user_id"], 202)
+                self.assertIsNone(db.user("alice"))
                 refused(403, "bundle", user)
                 refused(403, "admin/state", user)
                 for route in ("grant", "revoke", "rename"):
@@ -181,6 +181,9 @@ class BundleServerTest(unittest.TestCase):
                     self.assertEqual(json.load(response)["status"], "ok")
                 with call("admin/revoke", owner, {"username":"alice"}) as response:
                     self.assertEqual(json.load(response)["status"], "ok")
+                with call("me", user) as response:
+                    self.assertFalse(json.load(response)["hasAccess"])
+                self.assertIsNone(db.user("alice"))
                 refused(403, "bundle", user)
                 refused(404, "admin/reset", owner, {})
                 self.assertEqual(mutations, [("grant", "alice", EMAIL), ("rename", EMAIL, "new"), ("revoke", "alice")])

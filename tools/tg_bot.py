@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliver personal OneTap VPN subscriptions in a Telegram private chat."""
+"""Deliver personal Kyssnet subscriptions in a Telegram private chat."""
 
 import asyncio
 import json
@@ -135,7 +135,7 @@ def miniapp_info(public_base):
 def menu(admin, has_access, contact=None, webapp=None):
     rows = []
     if webapp:
-        rows.append(InlineKeyboardButton(text="Открыть OneTap VPN", web_app=webapp))
+        rows.append(InlineKeyboardButton(text="🚀 Открыть в Kyssnet" if has_access else "Открыть Kyssnet", web_app=webapp))
     if has_access:
         rows.extend((
             action("🔗 Моя подписка (.otvpn)", "subscription"),
@@ -225,7 +225,7 @@ def bot_router(config, api, db, operations):
                 elif data == "subscription":
                     if config.public_base:
                         await message.answer(f"{config.public_base}/sub/{client.token}.otvpn\n"
-                                             "Скопируйте ссылку.\nВ OneTap VPN нажмите «Вставить».",
+                                             "Скопируйте ссылку.\nВ Kyssnet нажмите «Вставить».",
                                              link_preview_options=LinkPreviewOptions(is_disabled=True))
                     else:
                         await message.answer("Ссылка пока недоступна. Скачайте файл .otvpn в этом чате.")
@@ -330,7 +330,7 @@ async def run():
     webapp = miniapp_info(config.public_base)
     if webapp:
         try:
-            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="OneTap VPN", web_app=webapp))
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Kyssnet", web_app=webapp))
         except TelegramAPIError:
             # Start messages still carry the Web App and chat actions.
             pass

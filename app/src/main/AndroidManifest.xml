@@ -16,7 +16,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="OneTap VPN"
+        android:label="@string/app_name"
         android:networkSecurityConfig="@xml/onetap_network_security"
         android:theme="@style/Theme.OneTapVPN"
         android:usesCleartextTraffic="false">
@@ -34,6 +34,7 @@
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.OneTapVPN">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -42,6 +43,40 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
                 <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="kyssnet" android:host="import" />
+                <data android:scheme="otvpn" android:host="import" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="*" android:pathPattern=".*\\.otvpn" android:pathSuffix=".otvpn" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:host="*" android:mimeType="*/*"
+                    android:pathPattern=".*\\.otvpn" android:pathSuffix=".otvpn" />
+            </intent-filter>
+            <!-- file:/// URIs have no authority, so Android cannot match their path in a filter. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" android:mimeType="*/*" />
+            </intent-filter>
+            <!-- Providers can hide the name behind a document ID. Verify OTVPN1 on import. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-otvpn" />
             </intent-filter>
         </activity>
 
@@ -54,7 +89,7 @@
             android:name=".engine.OneTapVpnTileService"
             android:exported="true"
             android:icon="@android:drawable/ic_lock_lock"
-            android:label="OneTap VPN"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
