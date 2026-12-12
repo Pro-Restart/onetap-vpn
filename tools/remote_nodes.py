@@ -173,9 +173,9 @@ class RemoteNode:
                 failures += 1
         return NodeSync(link, failures)
 
-    def sync_trusttunnel(self, clients, selected):
+    def sync_trusttunnel(self, clients, selected, rename=None):
         payload = json.dumps({**self.options, "clients": clients, "selected": selected,
-                              "commandTimeout": self.timeout / 3}).encode("utf-8")
+                              "rename": rename, "commandTimeout": self.timeout / 3}).encode("utf-8")
         if len(payload) > MAX_RPC_BYTES:
             raise NodeError("Too many clients for a TrustTunnel sync")
         helper = Path(__file__).with_name("trusttunnel_credentials.py").read_text(encoding="utf-8")
@@ -191,6 +191,42 @@ class RemoteNode:
         except (ValueError, KeyError, TypeError, RecursionError):
             raise NodeError("Invalid TrustTunnel response") from None
         return NodeSync(link, failures)
+
+    def rename(self, old, new, password, *, check_only=False):
+        if not valid_client_name(old) or not valid_client_name(new) or old == new:
+            raise NodeError("Invalid rename")
+        with self.lock:
+            if self.kind == "trusttunnel":
+                result = self.sync_trusttunnel({} if check_only else {new: password}, None if check_only else new,
+                                              {"old": old, "new": new, "check": check_only})
+                if result.failures or (not check_only and not result.link):
+                    raise NodeError("TrustTunnel could not complete the rename")
+                return
+            old_name, new_name = freeturn_name(old), freeturn_name(new)
+            if old_name == new_name:
+                raise NodeError("FreeTurn names collide")
+            status, _ = self.freeturn_rpc("client-conf", new_name)
+            if check_only:
+                if status != "not_found":
+                    raise NodeError("FreeTurn target already exists")
+                return
+            if status == "not_found":
+                result = self.sync_freeturn({new: password}, new)
+                if not result.link:
+                    raise NodeError("FreeTurn could not create the replacement")
+            elif status != "ok":
+                raise NodeError("FreeTurn replacement is unavailable")
+            status, _ = self.freeturn_rpc("client-conf", old_name)
+            if status == "not_found":
+                return
+            result = self.ssh([self.options["binaryPath"], "client-remove", f"--name={old_name}"])
+            try:
+                reply = json.loads(result.stdout)
+                if (not isinstance(reply, dict) or reply.get("proto") != 3 or
+                        reply.get("result") != "ok" or result.returncode != 0):
+                    raise ValueError()
+            except (ValueError, RecursionError):
+                raise NodeError("FreeTurn could not retire the previous client") from None
 
     def synchronize(self, clients, selected=None):
         if (selected is not None and selected not in clients) or not all(map(valid_client_name, clients)):

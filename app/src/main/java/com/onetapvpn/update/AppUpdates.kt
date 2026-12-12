@@ -134,6 +134,7 @@ internal class AppUpdates(context: Context) {
     }
 
     fun source(): UpdateSource = snapshot().source
+    fun forks(selected: String, force: Boolean = false): List<String> = forkCache.repositories(selected, force)
     fun latest(): AppRelease? = snapshot().latest()
 
     fun selectSource(selected: UpdateSource) = synchronized(stateLock) {
@@ -218,6 +219,7 @@ internal class AppUpdates(context: Context) {
         }
 
     private companion object {
+        val forkCache = UpdateForks()
         var checkLock = Any()
         val stateLock = Any()
         var revision = 0L
@@ -225,7 +227,7 @@ internal class AppUpdates(context: Context) {
 }
 
 
-private fun readReleaseBody(stream: InputStream): String? {
+internal fun readReleaseBody(stream: InputStream): String? {
     val result = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {

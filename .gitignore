@@ -7,5 +7,6 @@ tools/.env
 tools/extra-links.txt
 tools/remote_nodes.json
 tools/tg_bindings.sqlite3*
+tools/access.db*
 tools/__pycache__/
 *.otvpn

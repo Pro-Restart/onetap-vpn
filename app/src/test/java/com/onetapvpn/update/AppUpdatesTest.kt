@@ -4,6 +4,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AppUpdatesTest {
+    @Test fun forksArePublicSortedByPushTimeAndAvailableFromMemory() {
+        var requests = 0
+        var fail = false
+        val forks = UpdateForks(request = {
+            requests++
+            check(!fail)
+            """[
+                {"full_name":"old/project","private":false,"pushed_at":"2026-01-01T10:00:00Z"},
+                {"full_name":"private/project","private":true,"pushed_at":"2026-11-01T10:00:00Z"},
+                {"full_name":"new/project","private":false,"pushed_at":"2026-06-01T10:00:00Z"},
+                {"full_name":"other/project","private":false,"visibility":"internal"},
+                {"full_name":"bad/project/extra","private":false},
+                {"full_name":"pro-restart/onetap-vpn","private":false}
+            ]"""
+        }, clock = { 1 })
+        val sorted = listOf(UpdateSource.PRIMARY, "new/project", "old/project", "saved/project")
+        assertEquals(sorted, forks.repositories("saved/project"))
+        assertEquals(sorted, forks.repositories("saved/project"))
+        assertEquals(1, requests)
+        fail = true
+        assertEquals(sorted, forks.repositories("saved/project", force = true))
+        assertEquals(2, requests)
+        assertEquals(listOf(UpdateSource.PRIMARY, "saved/project"),
+            UpdateForks(request = { error("Offline") }).repositories("saved/project"))
+    }
+
     @Test fun comparesNumericComponentsAndStableVersions() {
         val release = requireNotNull(parseAppRelease(response("v1.10.0")))
         assertTrue(release.isNewerThan("1.9.9"))

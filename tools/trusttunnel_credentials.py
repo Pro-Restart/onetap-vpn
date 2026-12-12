@@ -62,6 +62,34 @@ def replace_file(path, content, metadata):
             os.unlink(pending)
 
 
+def rename_credentials(original, old, new, *, check_only=False):
+    if not valid_client_name(old) or not valid_client_name(new) or old == new:
+        raise ValueError("Invalid rename")
+    clients = tomllib.loads(original).get("client", [])
+    names = [row.get("username") for row in clients]
+    if new in names:
+        if check_only or old in names or names.count(new) != 1:
+            raise ValueError("Target username is already present")
+        return original
+    if check_only or old not in names:
+        return original
+    if names.count(old) != 1:
+        raise ValueError("Ambiguous username")
+    sections = re.split(r"(?m)(?=^[ \t]*\[\[\s*client\s*\]\])", original)
+    for index in range(1, len(sections)):
+        if tomllib.loads(sections[index])["client"][0].get("username") == old:
+            sections[index], count = re.subn(r"(?m)^([ \t]*username[ \t]*=)[^\r\n]*",
+                                              lambda match: match[1] + " " + json.dumps(new), sections[index], count=1)
+            if count != 1:
+                break
+            updated = "".join(sections)
+            records = tomllib.loads(updated)["client"]
+            if records == [{**row, "username": new} if row.get("username") == old else row for row in clients]:
+                return updated
+            break
+    raise ValueError("Cannot safely rewrite credentials")
+
+
 def update_node(request):
     import fcntl
 
@@ -77,7 +105,14 @@ def update_node(request):
         if len(data) > MAX_BYTES:
             raise ValueError("Credentials file exceeds the size limit")
         original = data.decode("utf-8")
-        updated, existing, failures = update_credentials(original, request["clients"])
+        rename = request.get("rename")
+        if rename:
+            proposed = rename_credentials(original, rename["old"], rename["new"], check_only=rename["check"])
+            if rename["check"]:
+                return {"link": None, "failures": 0}
+        else:
+            proposed = original
+        updated, existing, failures = update_credentials(proposed, request["clients"])
         commands = {"cwd": path.parent, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                     "timeout": request["commandTimeout"], "check": True}
         if updated != original:

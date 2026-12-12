@@ -58,6 +58,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ReadWritePaths=/opt/otvpn-builder
 
 [Install]
 WantedBy=multi-user.target
@@ -70,9 +71,28 @@ sudo systemctl enable --now onetap-bundle
 
 ## Telegram-бот
 
-Добавьте в `.env` токен бота `TG_BOT_TOKEN`, список числовых ID администраторов через запятую в `TG_ADMIN_IDS` и публичный HTTPS-адрес генератора в `PUBLIC_SUB_BASE_URL` вместе с префиксом Caddy. Бот обращается к генератору по `BUILDER_API_URL` и использует тот же `ADMIN_TOKEN`. Выдача происходит только в личном чате. Администраторам нужно один раз отправить боту `/start`, чтобы он мог присылать запросы на привязку.
+Укажите общий `ACCESS_DB_PATH` для генератора, бота и CLI. По умолчанию это `/opt/otvpn-builder/access.db`. До запуска служб создайте каталог с режимом `0700` и владельцем `onetap-bundle`. При другом пути укажите его родительский каталог в `ReadWritePaths` обеих служб. Сохраните базу при переносе сервера.
 
-Бот сверяет `tgId` по активным данным панели. Администратор может привязать свободного клиента кнопкой в запросе. Такая привязка хранится в локальной SQLite, а назначения из панели имеют приоритет. Сохраните базу из каталога состояния при переносе службы. Саму ссылку и файл следует передавать только владельцу профилей.
+Добавьте в `.env` `TG_BOT_TOKEN` и публичный HTTPS-адрес генератора `PUBLIC_SUB_BASE_URL` вместе с префиксом Caddy. Бот обращается к генератору по `BUILDER_API_URL` и использует тот же `ADMIN_TOKEN`. `TG_DEVELOPER_USERNAME` задаёт контакт разработчика, а `TG_ADMIN_IDS` добавляет получателей уведомлений. Права администратора выдаёт только SQLite.
+
+```sh
+sudo install -d -m 0700 -o onetap-bundle -g onetap-bundle /opt/otvpn-builder
+sudo -u onetap-bundle .venv/bin/python admin_cli.py admin-add @owner_name
+```
+
+После `admin-add` администратор открывает личный чат с ботом и отправляет `/start`. При первом входе бот закрепляет запись за числовым Telegram ID. Существующие привязки из старой базы не следует автоматически переводить в права по имени. Создайте проверенные привязки командами `grant`.
+
+CLI без аргументов открывает меню. Эти же действия доступны кнопками администратора в боте.
+
+| Команда | Действие |
+|---|---|
+| `admin-add @username` / `admin-remove @username` | Добавить или снять администратора |
+| `grant @username [client_email]` | Выдать доступ и подготовить удалённые профили |
+| `revoke @username` | Закрыть выдачу файла ботом и доступ по подписочной ссылке |
+| `list` | Показать администраторов, привязки и статусы |
+| `rename old_client new_client` | Обновить имя в 3x-ui, на удалённых узлах и в SQLite |
+
+Для создания и переименования нужен API 3x-ui `/panel/api/clients`. Новый клиент без указанного `client_email` прикрепляется к `XUI_PROVISION_INBOUND_IDS` или к первому доступному инбаунду подписки. При переименовании FreeTurn создаёт новый ключ клиента и удаляет старую запись. TrustTunnel сохраняет пароль и перечитывает файл. Если один из сервисов недоступен, повторите ту же команду `rename` после восстановления сервиса. Старый URL отзывается, а бот выдаёт новый. Отзыв доступа к выдаче сам по себе не отключает уже скачанные конфигурации. [API 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/web/controller/client.go#L277-L339) · [Команда FreeTurn client-remove](https://github.com/hackdiaz-dev/free-turn-proxy/blob/f254ba7ba83985fd30452254fc314df9b096dac9/scripts/install.sh#L1298-L1306).
 
 Версия библиотеки и её контракт указаны в [описании зависимости](design.md).
 
@@ -89,9 +109,6 @@ Type=simple
 User=onetap-bundle
 Group=onetap-bundle
 WorkingDirectory=/opt/onetapvpn/tools
-StateDirectory=onetap-bundle-bot
-StateDirectoryMode=0700
-Environment=TG_BINDINGS_DB=/var/lib/onetap-bundle-bot/bindings.sqlite3
 UMask=0077
 ExecStart=/opt/onetapvpn/tools/.venv/bin/python tg_bot.py
 Restart=on-failure
@@ -99,6 +116,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ReadWritePaths=/opt/otvpn-builder
 
 [Install]
 WantedBy=multi-user.target

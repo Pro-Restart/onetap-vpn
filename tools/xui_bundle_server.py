@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import (
     HTTPCookieProcessor,
@@ -28,6 +28,7 @@ from urllib.request import (
 )
 
 from build_bundle import MAX_BYTES, MAX_PASSWORD_LENGTH, build_bundle
+from access_db import AccessDB, DEFAULT_ACCESS_DB
 from remote_nodes import NodeError, NodeSync, load_remote_nodes, valid_client_name
 
 
@@ -149,13 +150,15 @@ class XuiPanel:
                                    HTTPSHandler(context=ssl.create_default_context()))
         self.lock = Lock()
 
-    def request(self, path, data=None, csrf=None):
+    def request(self, path, data=None, csrf=None, *, content_type=None):
         headers = {
             "Accept": "application/json",
             "X-Requested-With": "XMLHttpRequest",
         }
         if csrf:
             headers["X-CSRF-Token"] = csrf
+        if content_type:
+            headers["Content-Type"] = content_type
         req = Request(self.config.base_url + path, data=data, headers=headers)
         with self.opener.open(req, timeout=PANEL_TIMEOUT) as response:
             body = response.read(PANEL_LIMIT + 1)
@@ -201,7 +204,25 @@ class XuiPanel:
             except HTTPError as error:
                 error.close()
                 raise PanelError() from None
-            except (URLError, OSError, ValueError):
+            except (OSError, ValueError):
+                raise PanelError() from None
+
+    def write_client(self, endpoint, payload):
+        with self.lock:
+            try:
+                if not len(self.cookies):
+                    self.login()
+                csrf = self.request("/csrf-token").get("obj")
+                if not isinstance(csrf, str) or not csrf:
+                    raise PanelError()
+                response = self.request("/panel/api/clients/" + endpoint, json.dumps(payload).encode(),
+                                        csrf, content_type="application/json")
+                if response.get("success") is not True:
+                    raise PanelError()
+            except HTTPError as error:
+                error.close()
+                raise PanelError() from None
+            except (OSError, ValueError):
                 raise PanelError() from None
 
 
@@ -488,10 +509,12 @@ def background_sync(stop, subscriptions):
         stop.wait(max(0, SYNC_INTERVAL - (monotonic() - started)))
 
 
-def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True):
+def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True, allowed=None):
     if not any(client["email"] == email for _, _, client in enabled_clients(inbounds)):
         return [], []
     accounts = active_accounts(inbounds) if nodes else {}
+    if allowed is not None:
+        accounts = {name: secret for name, secret in accounts.items() if allowed(name)}
     if not sync_all and nodes:
         if email not in accounts:
             raise NodeError("Invalid client name")
@@ -536,15 +559,17 @@ class SubscriptionEntry:
 
 
 class BundleSubscriptions:
-    def __init__(self, config, panel, nodes=(), *, clock=monotonic):
+    def __init__(self, config, panel, nodes=(), *, clock=monotonic, access=None):
         self.config = config
         self.panel = panel
         self.nodes = nodes
         self.clock = clock
+        self.access = access
         self.lock = Lock()
         self.panel_lock = Lock()
         self.active = {}
         self.access_until = 0
+        self.policy_revision = 0
         self.executor = ThreadPoolExecutor(max_workers=4)
 
     def refresh_clients(self, *, if_expired=False):
@@ -554,6 +579,7 @@ class BundleSubscriptions:
                     return
             inbounds = self.panel.inbounds()
             clients = client_list(inbounds)
+            clients = [client for client in clients if self.allowed(client["email"])]
             with self.lock:
                 active = {}
                 for client in clients:
@@ -566,6 +592,13 @@ class BundleSubscriptions:
             return inbounds, clients
 
     def get(self, token):
+        if self.access:
+            revision = self.access.policy_revision()
+            with self.lock:
+                changed = revision != self.policy_revision
+                if changed:
+                    self.access_until = 0
+                    self.policy_revision = revision
         # A current panel snapshot authorizes cached reads without any network calls.
         with self.lock:
             expired = self.clock() >= self.access_until
@@ -576,14 +609,17 @@ class BundleSubscriptions:
                 inbounds = snapshot[0]
         with self.lock:
             entry = self.active.get(token)
-            if entry is None:
+            if entry is None or not self.allowed(entry.email):
                 raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
             if entry.bundle is not None:
                 if self.clock() >= max(entry.expires, entry.retry_after):
                     self.schedule(token, entry, inbounds)
                 return entry.bundle
             pending = self.schedule(token, entry, inbounds)
-        return pending.result()
+        bundle = pending.result()
+        if not self.allowed(entry.email):
+            raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
+        return bundle
 
     def schedule(self, token, entry, inbounds):
         # The caller holds self.lock, so concurrent requests share one build.
@@ -651,8 +687,20 @@ class BundleSubscriptions:
         entry.retry_after = 0
 
     def links(self, inbounds, email, *, sync_all=True):
+        if self.access:
+            with self.access.exclusive():
+                return self.collect(inbounds, email, sync_all)
+        return self.collect(inbounds, email, sync_all)
+
+    def allowed(self, email):
+        return not self.access or not self.access.blocked(email)
+
+    def collect(self, inbounds, email, sync_all):
+        if not self.allowed(email):
+            raise BundleError(HTTPStatus.NOT_FOUND, "Подписка недоступна.")
         try:
-            links, extra = collect_bundle_links(self.config, inbounds, email, self.nodes, sync_all=sync_all)
+            links, extra = collect_bundle_links(self.config, inbounds, email, self.nodes, sync_all=sync_all,
+                                                allowed=self.allowed if self.access else None)
         except NodeError:
             raise BundleError(HTTPStatus.BAD_GATEWAY,
                               "Не удалось получить персональные профили со всех узлов. Повторите попытку.") from None
@@ -778,7 +826,8 @@ def main():
         raise SystemExit("Check tools/.env and the configured remote nodes file.") from None
     panel = XuiPanel(config)
     stop = Event()
-    subscriptions = BundleSubscriptions(config, panel, nodes)
+    access = AccessDB(environment().get("ACCESS_DB_PATH", DEFAULT_ACCESS_DB))
+    subscriptions = BundleSubscriptions(config, panel, nodes, access=access)
     with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, panel, subscriptions=subscriptions)) as server:
         worker = Thread(target=background_sync, args=(stop, subscriptions), daemon=True)
         worker.start()

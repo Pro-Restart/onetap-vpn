@@ -103,7 +103,7 @@ internal fun UpdatesScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Установлено · ${BuildConfig.VERSION_NAME}")
-            UpdateSourceCard(source, sourceEnabled, ::changeSource)
+            UpdateSourceCard(updates, source, sourceEnabled, ::changeSource)
             Text(release?.let { "Последний выпуск · ${it.tag}" } ?: "Последний выпуск", style = MaterialTheme.typography.titleLarge)
             release?.publishedAt?.let(::releaseDate)?.let { Text("Дата выпуска · $it") }
             val status = when {
@@ -169,14 +169,49 @@ internal fun UpdatesScreen(
 }
 
 @Composable
-private fun UpdateSourceCard(source: UpdateSource, enabled: Boolean, onChange: (UpdateSource) -> Unit) {
-    var input by rememberSaveable(source.repository) { mutableStateOf(if (source.isPrimary) "" else source.repository) }
+private fun UpdateSourceCard(updates: AppUpdates, source: UpdateSource, enabled: Boolean, onChange: (UpdateSource) -> Unit) {
+    var input by rememberSaveable(source.repository) { mutableStateOf(source.repository) }
+    var expanded by remember { mutableStateOf(false) }
+    var manual by rememberSaveable { mutableStateOf(false) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(false) }
+    var repositories by remember { mutableStateOf(listOf(UpdateSource.PRIMARY, source.repository).distinct()) }
+    LaunchedEffect(updates, refresh) {
+        loading = true
+        try {
+            repositories = withContext(Dispatchers.IO) { updates.forks(source.repository, force = refresh > 0) }
+        } finally {
+            loading = false
+        }
+    }
     val parsed = UpdateSource.parse(input, source.includePrereleases)
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Источник обновлений", style = MaterialTheme.typography.titleMedium)
-            Text(source.repository + if (source.isPrimary) " (основной)" else "")
-            OutlinedTextField(
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+                        Text(source.repository + if (source.isPrimary) " (основной) ▾" else " ▾")
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        (repositories + source.repository).distinctBy { it.lowercase(Locale.ROOT) }.forEach { repo ->
+                            DropdownMenuItem(text = { Text(if (repo == UpdateSource.PRIMARY) "$repo (основной)" else repo) },
+                                onClick = {
+                                    expanded = false
+                                    manual = false
+                                    UpdateSource.parse(repo, source.includePrereleases)?.let(onChange)
+                                })
+                        }
+                        DropdownMenuItem(text = { Text("Указать другой репозиторий вручную…") }, onClick = {
+                            expanded = false
+                            manual = true
+                        })
+                    }
+                }
+                TextButton(onClick = { refresh++ }, enabled = enabled && !loading) { Text("↻") }
+            }
+            if (manual) {
+                OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
                 enabled = enabled,
@@ -187,14 +222,11 @@ private fun UpdateSourceCard(source: UpdateSource, enabled: Boolean, onChange: (
                     { Text("Введите репозиторий в формате owner/repo") }
                 } else null,
                 singleLine = true
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(enabled = enabled && !source.isPrimary, onClick = {
-                    UpdateSource.parse(UpdateSource.PRIMARY, source.includePrereleases)?.let(onChange)
-                }) { Text("Основной") }
-                TextButton(enabled = enabled && parsed != null && parsed != source, onClick = {
+                )
+                TextButton(enabled = enabled && parsed != null, onClick = {
                     parsed?.let(onChange)
-                }) { Text("Сохранить форк") }
+                    manual = false
+                }) { Text("Сохранить репозиторий") }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("Включать пререлизы", Modifier.weight(1f))
