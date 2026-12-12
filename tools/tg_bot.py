@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -135,10 +135,13 @@ def miniapp_info(public_base):
     return WebAppInfo(url=f"{public_base.rstrip('/')}/webapp/?v={version}")
 
 
-def menu(admin, has_access, contact=None, webapp=None):
+def menu(admin, has_access, contact=None, webapp=None, *, public_base="", sub_url=None):
     rows = []
+    if has_access and public_base and sub_url:
+        rows.append(InlineKeyboardButton(text="🚀 Открыть в Kyssnet",
+                                         url=f"{public_base}/open.html?url={quote(sub_url, safe='')}"))
     if webapp:
-        rows.append(InlineKeyboardButton(text="🚀 Открыть в Kyssnet" if has_access else "Открыть Kyssnet", web_app=webapp))
+        rows.append(InlineKeyboardButton(text="Открыть Mini App", web_app=webapp))
     if has_access:
         rows.extend((
             action("🔗 Моя подписка (.otvpn)", "subscription"),
@@ -174,9 +177,19 @@ def bot_router(config, api, db, operations):
     async def show(message, user):
         admin, email = await asyncio.to_thread(db.authenticate, user.id, user.username)
         allowed = email is not None and not await asyncio.to_thread(db.blocked, email)
+        sub_url = None
+        if allowed and config.public_base:
+            try:
+                clients = await asyncio.to_thread(api.clients)
+                client = next((item for item in clients if item.email == email), None)
+                if client:
+                    sub_url = f"{config.public_base}/sub/{client.token}.otvpn"
+            except BotError:
+                pass
         contact = await asyncio.to_thread(contact_url, config, db)
         await message.answer("Выберите действие." if allowed else "У вашего аккаунта пока нет доступа.",
-                             reply_markup=menu(admin, allowed, contact, webapp))
+                             reply_markup=menu(admin, allowed, contact, webapp,
+                                               public_base=config.public_base, sub_url=sub_url))
 
     @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE, F.from_user)
     async def start(message: Message):

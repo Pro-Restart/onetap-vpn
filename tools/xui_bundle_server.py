@@ -857,6 +857,7 @@ class BundleSubscriptions:
 def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
     page = (HERE / "bundle-builder.html").read_bytes()
     webapp_page = (HERE / "miniapp.html").read_text(encoding="utf-8")
+    open_page = (HERE / "open.html").read_text(encoding="utf-8")
     subscriptions = subscriptions or BundleSubscriptions(config, panel, nodes)
     if miniapp is not None:
         from telegram_webapp import WebAppError
@@ -900,6 +901,12 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
             subscription = re.fullmatch(r"/sub/([0-9a-f]{64})\.otvpn", self.path)
             if self.path in {"/", "/bundle-builder.html"}:
                 self.respond(HTTPStatus.OK, page, "text/html; charset=utf-8")
+            elif self.path.partition("?")[0] == "/open.html":
+                nonce = secrets.token_urlsafe(24)
+                policy = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                          "base-uri 'none'; frame-ancestors 'none'")
+                self.respond(HTTPStatus.OK, open_page.replace("__SCRIPT_NONCE__", nonce).encode(),
+                             "text/html; charset=utf-8", policy=policy)
             elif self.path.partition("?")[0] in {"/webapp", "/webapp/"}:
                 nonce = secrets.token_urlsafe(24)
                 policy = (f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org/js/telegram-web-app.js; "

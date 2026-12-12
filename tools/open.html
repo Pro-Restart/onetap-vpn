@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Открыть в Kyssnet</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #0e1220; color: #edf4fd; }
+  body { min-height: 100dvh; margin: 0; display: grid; place-items: center; padding: 16px; box-sizing: border-box; }
+  main { width: min(100%, 28rem); box-sizing: border-box; background: #181f30; border: 1px solid #38445b; border-radius: 18px; padding: 24px; }
+  h1 { margin-top: 0; }
+  p { color: #c1cde0; }
+  a { display: block; padding: 12px; text-align: center; border-radius: 10px; background: #66e8cf; color: #082821; text-decoration: none; font-weight: 650; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Kyssnet</h1>
+  <a id="open" hidden>🚀 Открыть в Kyssnet</a>
+  <p id="status" role="status">Проверяем ссылку подписки…</p>
+  <p>Для открытия из Telegram включите «Открывать поддерживаемые ссылки» для bridge.geniigg.ru в настройках приложения Kyssnet на Android.</p>
+</main>
+<script nonce="__SCRIPT_NONCE__">
+  const params = new URLSearchParams(location.search);
+  const statusText = document.getElementById("status");
+  try {
+    if (params.getAll("url").length !== 1) throw new Error();
+    const subscription = params.get("url");
+    const parsed = new URL(subscription);
+    if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.hash) {
+      throw new Error();
+    }
+    const button = document.getElementById("open");
+    button.href = "intent://import?url=" + encodeURIComponent(subscription)
+      + "#Intent;scheme=kyssnet;package=com.onetapvpn;end";
+    button.hidden = false;
+    statusText.textContent = "Нажмите кнопку, чтобы импортировать подписку в приложении.";
+  } catch {
+    statusText.textContent = "Ссылка подписки некорректна. Откройте свежую ссылку из Telegram.";
+  }
+</script>
+</body>
+</html>

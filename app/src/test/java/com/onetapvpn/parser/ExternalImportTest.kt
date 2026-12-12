@@ -10,7 +10,9 @@ class ExternalImportTest {
         val query = "?url=" + URLEncoder.encode(link, "UTF-8")
         val route = "https://bridge.geniigg.ru:8642/api_v3/keygen/open.html"
         assertEquals(ExternalImport.Subscription(link), parseExternalImport(route + query))
-        for (wrong in listOf(route.replace(":8642", ""), route.replace("bridge.geniigg.ru", "example.com"),
+        assertEquals(ExternalImport.Subscription(link), parseExternalImport(route.replace(":8642", "") + query))
+        assertEquals(ExternalImport.Subscription(link), parseExternalImport(route.replace(":8642", ":443") + query))
+        for (wrong in listOf(route.replace(":8642", ":65536"), route.replace("bridge.geniigg.ru", "example.com"),
             route + "/other", route.replace("https://", "https://user@"))) {
             assertNull(parseExternalImport(wrong + query))
         }

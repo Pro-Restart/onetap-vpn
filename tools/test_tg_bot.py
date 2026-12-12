@@ -290,7 +290,8 @@ class TelegramBotTest(unittest.TestCase):
         async def dispatch():
             capture = Capture()
             dispatcher = Dispatcher()
-            dispatcher.include_router(bot_router(config, SimpleNamespace(), db, SimpleNamespace()))
+            api = SimpleNamespace(clients=lambda: [SimpleNamespace(email=EMAIL, token="a" * 64)])
+            dispatcher.include_router(bot_router(config, api, db, SimpleNamespace()))
             bot = Bot("123456:synthetic", session=capture)
             message = {"message_id": 1, "date": 1, "chat": {"id": 202, "type": "private"},
                        "from": {"id": 202, "is_bot": False, "first_name": "Synthetic", "username": "Unknown"},
@@ -300,5 +301,16 @@ class TelegramBotTest(unittest.TestCase):
             buttons = capture.calls[0].reply_markup.inline_keyboard
             self.assertEqual(buttons[0][0].web_app, miniapp_info(config.public_base))
             self.assertEqual(buttons[1][0].url, "https://t.me/developer")
+            db.grant("Unknown", EMAIL)
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 2, "message": message}))
+            buttons = capture.calls[-1].reply_markup.inline_keyboard
+            from urllib.parse import parse_qs, urlsplit
+            direct = buttons[0][0]
+            self.assertEqual(direct.text, "🚀 Открыть в Kyssnet")
+            self.assertIsNone(direct.web_app)
+            self.assertEqual(urlsplit(direct.url).path, urlsplit(config.public_base).path + "/open.html")
+            self.assertEqual(parse_qs(urlsplit(direct.url).query),
+                             {"url": [f"{config.public_base}/sub/{'a' * 64}.otvpn"]})
+            self.assertEqual(buttons[1][0].web_app, miniapp_info(config.public_base))
 
         asyncio.run(dispatch())

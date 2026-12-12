@@ -18,7 +18,7 @@ internal fun parseExternalImport(value: String): ExternalImport? {
             wrappedSubscription(uri)
         }
         "https" -> when {
-            uri.host.equals("bridge.geniigg.ru", ignoreCase = true) && uri.port == 8642 &&
+            uri.host.equals("bridge.geniigg.ru", ignoreCase = true) && (uri.port == -1 || uri.port in 1..65535) &&
                 uri.rawPath == "/api_v3/keygen/open.html" && uri.rawUserInfo == null && uri.rawFragment == null ->
                 wrappedSubscription(uri)
             uri.path?.endsWith(".otvpn", ignoreCase = true) == true -> externalSubscription(value)
