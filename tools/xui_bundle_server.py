@@ -8,7 +8,7 @@ import json
 import os
 import re
 import ssl
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.cookiejar import CookieJar
@@ -46,6 +46,7 @@ REQUEST_LIMIT = 8192
 PANEL_LIMIT = 32 * 1024 * 1024
 PANEL_TIMEOUT = 10
 SYNC_INTERVAL = 60
+SUBSCRIPTION_CACHE_TTL = 300
 
 
 class PanelError(Exception):
@@ -61,6 +62,7 @@ class Config:
     extra_links: Path | None
     token: bytes
     remote_nodes_file: Path | None = None
+    subscription_cache_ttl_sec: int = SUBSCRIPTION_CACHE_TTL
 
     @classmethod
     def from_env(cls, path=HERE / ".env"):
@@ -99,9 +101,15 @@ class Config:
             raise ValueError("ADMIN_TOKEN must be printable ASCII without spaces")
         extra = values.get("EXTRA_LINKS_FILE")
         remote = values.get("REMOTE_NODES_FILE")
+        try:
+            ttl = int(values.get("SUBSCRIPTION_CACHE_TTL_SEC", str(SUBSCRIPTION_CACHE_TTL)))
+        except ValueError:
+            ttl = 0
+        if ttl <= 0:
+            raise ValueError("SUBSCRIPTION_CACHE_TTL_SEC must be a positive integer")
         return cls(base, required("XUI_USERNAME"), required("XUI_PASSWORD"),
                    public_host(required("XUI_PUBLIC_HOST")), path.parent / extra if extra else None, token.encode("ascii"),
-                   path.parent / remote if remote else None)
+                   path.parent / remote if remote else None, ttl)
 
 
 def public_host(host):
@@ -448,14 +456,11 @@ def synchronize_node(node, accounts, selected=None):
         return NodeSync(failures=len(accounts))
 
 
-def background_sync(stop, panel, nodes):
+def background_sync(stop, subscriptions):
     while not stop.is_set():
         started = monotonic()
         try:
-            accounts = active_accounts(panel.inbounds())
-            with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as executor:
-                results = list(executor.map(lambda node: synchronize_node(node, accounts), nodes))
-            failures = sum(result.failures for result in results)
+            failures = subscriptions.warm(stop)
             if failures:
                 print(f"Remote synchronization could not complete {failures} account operations.", flush=True)
         except PanelError:
@@ -463,10 +468,14 @@ def background_sync(stop, panel, nodes):
         stop.wait(max(0, SYNC_INTERVAL - (monotonic() - started)))
 
 
-def collect_bundle_links(config, inbounds, email, nodes):
+def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True):
     if not any(client["email"] == email for _, _, client in enabled_clients(inbounds)):
         return [], []
     accounts = active_accounts(inbounds) if nodes else {}
+    if not sync_all and nodes:
+        if email not in accounts:
+            raise NodeError("Invalid client name")
+        accounts = {email: accounts[email]}
     with ThreadPoolExecutor(max_workers=min(8, len(nodes) + 2)) as executor:
         local = executor.submit(personal_links, inbounds, email, config.host)
         extra = executor.submit(read_extra_links, config.extra_links)
@@ -491,8 +500,160 @@ def subscription_token(admin_token, email):
     return hmac.digest(admin_token, email.encode("utf-8"), "sha256").hex()
 
 
-def handler_for(config, panel, nodes=()):
+class BundleError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(repr=False)
+class SubscriptionEntry:
+    email: str
+    bundle: bytes | None = None
+    expires: float = 0
+    retry_after: float = 0
+    pending: Future | None = None
+
+
+class BundleSubscriptions:
+    def __init__(self, config, panel, nodes=(), *, clock=monotonic):
+        self.config = config
+        self.panel = panel
+        self.nodes = nodes
+        self.clock = clock
+        self.lock = Lock()
+        self.panel_lock = Lock()
+        self.active = {}
+        self.access_until = 0
+        self.executor = ThreadPoolExecutor(max_workers=4)
+
+    def refresh_clients(self, *, if_expired=False):
+        with self.panel_lock:
+            with self.lock:
+                if if_expired and self.clock() < self.access_until:
+                    return
+            inbounds = self.panel.inbounds()
+            clients = client_list(inbounds)
+            with self.lock:
+                active = {}
+                for client in clients:
+                    email = client["email"]
+                    token = subscription_token(self.config.token, email)
+                    active[token] = self.active.get(token) or SubscriptionEntry(email)
+                    client["subscriptionToken"] = token
+                self.active = active
+                self.access_until = self.clock() + 2 * SYNC_INTERVAL
+            return inbounds, clients
+
+    def get(self, token):
+        # A current panel snapshot authorizes cached reads without any network calls.
+        with self.lock:
+            expired = self.clock() >= self.access_until
+        inbounds = None
+        if expired:
+            snapshot = self.refresh_clients(if_expired=True)
+            if snapshot is not None:
+                inbounds = snapshot[0]
+        with self.lock:
+            entry = self.active.get(token)
+            if entry is None:
+                raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
+            if entry.bundle is not None:
+                if self.clock() >= max(entry.expires, entry.retry_after):
+                    self.schedule(token, entry, inbounds)
+                return entry.bundle
+            pending = self.schedule(token, entry, inbounds)
+        return pending.result()
+
+    def schedule(self, token, entry, inbounds):
+        # The caller holds self.lock, so concurrent requests share one build.
+        if entry.pending is None:
+            entry.pending = self.executor.submit(self.refresh_entry, token, entry, inbounds, entry.bundle)
+        return entry.pending
+
+    def refresh_entry(self, token, entry, inbounds, previous):
+        try:
+            if inbounds is None:
+                inbounds, _ = self.refresh_clients()
+            with self.lock:
+                if self.active.get(token) is not entry:
+                    raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
+            links, extra = self.links(inbounds, entry.email, sync_all=False)
+            bundle = self.encode(links, extra, "")
+            with self.lock:
+                if self.active.get(token) is not entry:
+                    raise BundleError(HTTPStatus.NOT_FOUND, "Подписка не найдена.")
+                if entry.bundle is previous:
+                    self.store(entry, bundle)
+                return entry.bundle
+        except (PanelError, BundleError):
+            with self.lock:
+                entry.retry_after = self.clock() + SYNC_INTERVAL
+            raise
+        finally:
+            with self.lock:
+                entry.pending = None
+
+    def warm(self, stop):
+        inbounds, clients = self.refresh_clients()
+        failures = 0
+        for client in clients:
+            if stop.is_set():
+                break
+            token = client["subscriptionToken"]
+            with self.lock:
+                entry = self.active.get(token)
+                if entry is None or self.clock() < entry.retry_after:
+                    continue
+                pending = self.schedule(token, entry, inbounds)
+            try:
+                pending.result()
+            except (PanelError, BundleError):
+                failures += 1
+        return failures
+
+    def build(self, email, password):
+        inbounds, _ = self.refresh_clients()
+        token = subscription_token(self.config.token, email)
+        with self.lock:
+            entry = self.active.get(token)
+        links, extra = self.links(inbounds, email)
+        bundle = self.encode(links, extra, password)
+        public_bundle = self.encode(links, extra, "") if password else bundle
+        with self.lock:
+            if entry is not None and self.active.get(token) is entry:
+                self.store(entry, public_bundle)
+        return bundle
+
+    def store(self, entry, bundle):
+        entry.bundle = bundle
+        entry.expires = self.clock() + self.config.subscription_cache_ttl_sec
+        entry.retry_after = 0
+
+    def links(self, inbounds, email, *, sync_all=True):
+        try:
+            links, extra = collect_bundle_links(self.config, inbounds, email, self.nodes, sync_all=sync_all)
+        except NodeError:
+            raise BundleError(HTTPStatus.BAD_GATEWAY,
+                              "Не удалось получить персональные профили со всех узлов. Повторите попытку.") from None
+        except (ValueError, OSError):
+            raise BundleError(HTTPStatus.UNPROCESSABLE_ENTITY, "Проверьте конфигурацию генератора.") from None
+        if not links:
+            raise BundleError(HTTPStatus.NOT_FOUND, "У пользователя нет доступных профилей для экспорта.")
+        return links, extra
+
+    @staticmethod
+    def encode(links, extra, password):
+        try:
+            return make_bundle(links, extra, password)
+        except (ValueError, OSError):
+            raise BundleError(HTTPStatus.UNPROCESSABLE_ENTITY,
+                              "Не удалось создать бандл. Проверьте конфигурацию генератора.") from None
+
+
+def handler_for(config, panel, nodes=(), *, subscriptions=None):
     page = (HERE / "bundle-builder.html").read_bytes()
+    subscriptions = subscriptions or BundleSubscriptions(config, panel, nodes)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -533,27 +694,13 @@ def handler_for(config, panel, nodes=()):
             elif self.path == "/api/clients":
                 if self.authorized():
                     try:
-                        clients = client_list(panel.inbounds())
+                        _, clients = subscriptions.refresh_clients()
                     except PanelError:
                         self.panel_failure()
                     else:
-                        for client in clients:
-                            client["subscriptionToken"] = subscription_token(config.token, client["email"])
                         self.json_response(HTTPStatus.OK, {"clients": clients})
             elif subscription:
-                try:
-                    inbounds = panel.inbounds()
-                except PanelError:
-                    self.panel_failure()
-                    return
-                email = None
-                for client in client_list(inbounds):
-                    if hmac.compare_digest(subscription[1], subscription_token(config.token, client["email"])):
-                        email = client["email"]
-                if email is None:
-                    self.json_response(HTTPStatus.NOT_FOUND, {"error": "Подписка не найдена."})
-                    return
-                self.send_bundle(inbounds, email, "", "config")
+                self.send_bundle(lambda: subscriptions.get(subscription[1]), "config")
             else:
                 self.json_response(HTTPStatus.NOT_FOUND, {"error": "Страница не найдена."})
 
@@ -582,31 +729,16 @@ def handler_for(config, panel, nodes=()):
             except (ValueError, OSError):
                 self.json_response(HTTPStatus.BAD_REQUEST, {"error": "Некорректный запрос."})
                 return
+            self.send_bundle(lambda: subscriptions.build(email, password), email)
+
+        def send_bundle(self, build, filename):
             try:
-                inbounds = panel.inbounds()
+                bundle = build()
             except PanelError:
                 self.panel_failure()
                 return
-            self.send_bundle(inbounds, email, password, email)
-
-        def send_bundle(self, inbounds, email, password, filename):
-            try:
-                links, extra = collect_bundle_links(config, inbounds, email, nodes)
-            except NodeError:
-                self.json_response(HTTPStatus.BAD_GATEWAY, {
-                    "error": "Не удалось получить персональные профили со всех узлов. Повторите попытку."
-                })
-                return
-            except (ValueError, OSError):
-                self.json_response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Проверьте конфигурацию генератора."})
-                return
-            if not links:
-                self.json_response(HTTPStatus.NOT_FOUND, {"error": "У пользователя нет доступных профилей для экспорта."})
-                return
-            try:
-                bundle = make_bundle(links, extra, password)
-            except (ValueError, OSError):
-                self.json_response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Не удалось создать бандл. Проверьте конфигурацию генератора."})
+            except BundleError as error:
+                self.json_response(error.status, {"error": str(error)})
                 return
             self.respond(HTTPStatus.OK, bundle, "application/octet-stream", Content_Disposition=attachment(filename))
 
@@ -624,9 +756,10 @@ def main():
         raise SystemExit("Check tools/.env and the configured remote nodes file.") from None
     panel = XuiPanel(config)
     stop = Event()
-    with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, panel, nodes)) as server:
-        if nodes:
-            Thread(target=background_sync, args=(stop, panel, nodes), daemon=True).start()
+    subscriptions = BundleSubscriptions(config, panel, nodes)
+    with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, panel, subscriptions=subscriptions)) as server:
+        worker = Thread(target=background_sync, args=(stop, subscriptions), daemon=True)
+        worker.start()
         print("Bundle builder listening on http://127.0.0.1:8643", flush=True)
         try:
             server.serve_forever()
@@ -634,6 +767,8 @@ def main():
             pass
         finally:
             stop.set()
+            worker.join()
+            subscriptions.executor.shutdown()
 
 
 if __name__ == "__main__":

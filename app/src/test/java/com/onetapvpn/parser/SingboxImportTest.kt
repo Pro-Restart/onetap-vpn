@@ -11,6 +11,7 @@ import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -202,6 +203,18 @@ class SingboxImportTest {
         })
         val slow = SubscriptionImporter(SubscriptionTransport { awaitCancellation() }, timeoutMillis = 15)
         assertEquals(SubscriptionError.TIMEOUT, failure { slow.load("https://example.com/servers", false) })
+    }
+
+    @Test fun subscriptionTimeoutAllowsColdServerResponseAndStillBoundsTotalDownload() = runTest {
+        assertEquals(20_000, SUBSCRIPTION_CONNECT_TIMEOUT_MS)
+        assertEquals(45_000, SUBSCRIPTION_READ_TIMEOUT_MS)
+        assertTrue(SUBSCRIPTION_TOTAL_TIMEOUT_MS > SUBSCRIPTION_CONNECT_TIMEOUT_MS + SUBSCRIPTION_READ_TIMEOUT_MS)
+        val importer = SubscriptionImporter(SubscriptionTransport { uri ->
+            delay(if (uri.path == "/cold") 60_000L else 71_000L)
+            SubscriptionExchange.Body(mihomoVless.toByteArray())
+        })
+        assertEquals(1, importer.load("https://example.com/cold", false).profiles.size)
+        assertEquals(SubscriptionError.TIMEOUT, failure { importer.load("https://example.com/slow", false) })
     }
 
     @Test fun explicitHttpTransportReadsChunkedGzipFromLoopback() = runBlocking {

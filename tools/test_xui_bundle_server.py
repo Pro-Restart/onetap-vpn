@@ -5,6 +5,7 @@ import json
 import threading
 import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,9 @@ from remote_nodes import (
     NodeError, NodeSync, RemoteNode, describe_freeturn_link, freeturn_name, load_remote_nodes, parse_freeturn_reply,
 )
 from trusttunnel_credentials import update_credentials, valid_client_name
-from xui_bundle_server import Config, XuiPanel, active_accounts, client_list, handler_for, personal_links, subscription_token
+from xui_bundle_server import (
+    BundleSubscriptions, Config, XuiPanel, active_accounts, client_list, handler_for, personal_links, subscription_token,
+)
 
 
 EMAIL = "alice@example.test"
@@ -124,14 +127,16 @@ class BundleServerTest(unittest.TestCase):
             path.write_text("# local config\ntt://synthetic#Extra\nhttps://example.com/sub\n", encoding="utf-8")
             config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", path, b"test-admin-token")
             auth = {"Authorization": "Bearer test-admin-token"}
-            with running(handler_for(config, Panel())) as api:
+            panel = Panel()
+            with running(handler_for(config, panel)) as api:
                 with self.assertRaises(HTTPError) as denied:
                     urlopen(f"{api}/api/clients")
                 self.assertEqual(denied.exception.code, 401)
                 denied.exception.close()
                 with urlopen(Request(f"{api}/api/clients", headers=auth)) as response:
                     listing = json.load(response)["clients"]
-                    self.assertEqual(listing[0].pop("subscriptionToken"), subscription_token(config.token, EMAIL))
+                    token = listing[0].pop("subscriptionToken")
+                    self.assertEqual(token, subscription_token(config.token, EMAIL))
                     self.assertEqual(listing, client_list([VLESS, HYSTERIA]))
                     self.assertEqual(len(listing[0]["inbounds"]), 2)
                     self.assertNotIn(UUID, json.dumps(listing))
@@ -148,6 +153,11 @@ class BundleServerTest(unittest.TestCase):
                     self.assertEqual(cleartext(bundle, password).splitlines(),
                                      personal_links([VLESS, HYSTERIA], EMAIL, config.host)
                                      + ["tt://synthetic#Extra", "https://example.com/sub"])
+                with patch.object(panel, "inbounds", side_effect=AssertionError("Cached request called the panel")):
+                    with urlopen(f"{api}/sub/{token}.otvpn", timeout=0.5) as response:
+                        public_bundle = response.read()
+                self.assertEqual(public_bundle[:7], b"OTVPN1\0")
+                self.assertEqual(cleartext(public_bundle), cleartext(bundle, password))
 
     def test_personal_subscription_token_and_live_encrypted_download(self):
         self.assertEqual(subscription_token(bytes([0x0B]) * 20, "Hi There"),
@@ -159,10 +169,13 @@ class BundleServerTest(unittest.TestCase):
         inbounds = [VLESS]
         panel = SimpleNamespace(inbounds=lambda: inbounds[:])
         config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, key)
-        with running(handler_for(config, panel)) as api:
+        subscriptions = BundleSubscriptions(config, panel)
+        self.addCleanup(subscriptions.executor.shutdown)
+        with running(handler_for(config, panel, subscriptions=subscriptions)) as api:
             url = f"{api}/sub/{token}.otvpn"
             for entries in ([VLESS], [HYSTERIA, VLESS]):
                 inbounds[:] = entries
+                subscriptions.warm(threading.Event())
                 with urlopen(url) as response:
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
                     self.assertEqual(response.headers["Content-Type"], "application/octet-stream")
@@ -176,10 +189,67 @@ class BundleServerTest(unittest.TestCase):
                 with denied.exception as response:
                     self.assertEqual(response.code, 404)
             inbounds.clear()
+            subscriptions.refresh_clients()
             with self.assertRaises(HTTPError) as revoked:
                 urlopen(url)
             with revoked.exception as response:
                 self.assertEqual(response.code, 404)
+
+    def test_subscription_cache_coalesces_cold_requests_and_serves_stale_while_refreshing(self):
+        key = b"test-admin-token"
+        token = subscription_token(key, EMAIL)
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, key,
+                        subscription_cache_ttl_sec=10)
+        now = [1]
+        panel = SimpleNamespace(inbounds=lambda: [VLESS])
+        started = threading.Event()
+        release_node = threading.Event()
+        node_calls = []
+
+        def synchronize(_, selected):
+            self.assertEqual(selected, EMAIL)
+            node_calls.append(selected)
+            started.set()
+            if not release_node.wait(3):
+                raise NodeError("Test node must be released")
+            return NodeSync(f"tt://synthetic-{len(node_calls)}")
+
+        node = SimpleNamespace(kind="trusttunnel", synchronize=synchronize)
+        subscriptions = BundleSubscriptions(config, panel, [node], clock=lambda: now[0])
+        self.addCleanup(subscriptions.executor.shutdown)
+        with running(handler_for(config, panel, subscriptions=subscriptions)) as api:
+            url = f"{api}/sub/{token}.otvpn"
+
+            def fetch(timeout=3):
+                with urlopen(url, timeout=timeout) as response:
+                    return response.read()
+
+            with ThreadPoolExecutor(max_workers=2) as requests:
+                first = requests.submit(fetch)
+                self.assertTrue(started.wait(1))
+                second = requests.submit(fetch)
+                release_node.set()
+                bundle = first.result()
+                self.assertEqual(second.result(), bundle)
+                self.assertEqual(node_calls, [EMAIL])
+            with patch.object(panel, "inbounds", side_effect=AssertionError("Hot GET called the panel")):
+                self.assertEqual(fetch(timeout=0.5), bundle)
+                self.assertEqual(node_calls, [EMAIL])
+
+            now[0] += 11
+            release_node.clear()
+            started.clear()
+            try:
+                self.assertEqual(fetch(timeout=0.5), bundle)
+                self.assertTrue(started.wait(1))
+                self.assertEqual(fetch(timeout=0.5), bundle)
+                pending = subscriptions.active[token].pending
+                self.assertEqual(node_calls, [EMAIL, EMAIL])
+            finally:
+                release_node.set()
+            refreshed = pending.result(timeout=3)
+            self.assertEqual(fetch(timeout=0.5), refreshed)
+            self.assertIn("tt://synthetic-2", cleartext(refreshed).splitlines())
 
     def test_panel_preserves_prefix_csrf_and_session_cookie(self):
         seen = []

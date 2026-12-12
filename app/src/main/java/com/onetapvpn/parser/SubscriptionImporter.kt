@@ -48,7 +48,7 @@ internal fun interface SubscriptionTransport {
 
 internal class SubscriptionImporter(
     private val transport: SubscriptionTransport = NetworkSubscriptionTransport,
-    private val timeoutMillis: Long = 20_000
+    private val timeoutMillis: Long = SUBSCRIPTION_TOTAL_TIMEOUT_MS
 ) {
     suspend fun load(
         input: String,
@@ -204,8 +204,9 @@ internal class SubscriptionImporter(
 }
 
 private val URI.effectivePort get() = if (port >= 0) port else if (scheme.equals("https", true)) 443 else 80
-private const val CONNECT_TIMEOUT = 5_000
-private const val READ_TIMEOUT = 10_000
+internal const val SUBSCRIPTION_CONNECT_TIMEOUT_MS = 20_000
+internal const val SUBSCRIPTION_READ_TIMEOUT_MS = 45_000
+internal const val SUBSCRIPTION_TOTAL_TIMEOUT_MS = 70_000L
 
 private object NetworkSubscriptionTransport : SubscriptionTransport {
     override suspend fun get(uri: URI): SubscriptionExchange =
@@ -229,8 +230,8 @@ private interface SubscriptionRequest : AutoCloseable {
 
 private class HttpsRequest(uri: URI) : SubscriptionRequest {
     private val connection = (uri.toURL().openConnection() as HttpsURLConnection).apply {
-        connectTimeout = CONNECT_TIMEOUT
-        readTimeout = READ_TIMEOUT
+        connectTimeout = SUBSCRIPTION_CONNECT_TIMEOUT_MS
+        readTimeout = SUBSCRIPTION_READ_TIMEOUT_MS
         instanceFollowRedirects = false
         useCaches = false
         setRequestProperty("Accept-Encoding", "gzip")
@@ -251,8 +252,8 @@ private class HttpRequest(private val uri: URI) : SubscriptionRequest {
 
     override fun execute(): SubscriptionExchange {
         val host = uri.host.removeSurrounding("[", "]")
-        socket.connect(InetSocketAddress(host, uri.effectivePort), CONNECT_TIMEOUT)
-        socket.soTimeout = READ_TIMEOUT
+        socket.connect(InetSocketAddress(host, uri.effectivePort), SUBSCRIPTION_CONNECT_TIMEOUT_MS)
+        socket.soTimeout = SUBSCRIPTION_READ_TIMEOUT_MS
         val config = Http1Config.custom().setMaxHeaderCount(64).setMaxLineLength(8192).build()
         val connection = DefaultBHttpClientConnection(config).apply { bind(socket) }
         val path = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
