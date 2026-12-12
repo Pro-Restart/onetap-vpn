@@ -212,9 +212,19 @@ def first(value):
     return next(iter(strings(value)), "") if isinstance(value, list) else text(value)
 
 
+def inbound_order(inbound):
+    def number(value):
+        try:
+            return int(value or 0)
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
+    return -number(inbound.get("sortOrder") or inbound.get("sort")), number(inbound.get("id"))
+
+
 def enabled_clients(inbounds):
     rows = (inbound for inbound in inbounds if isinstance(inbound, dict))
-    for inbound in sorted(rows, key=lambda row: row["id"] if type(row.get("id")) is int else float("inf")):
+    for inbound in sorted(rows, key=inbound_order):
         if inbound.get("enable") is not True:
             continue
         protocol = inbound.get("protocol")

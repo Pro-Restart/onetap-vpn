@@ -272,13 +272,19 @@ class BundleServerTest(unittest.TestCase):
         self.assertEqual(decode(finland), {**source, "name": "🇫🇮 Финляндия", "direct": False})
         self.assertEqual(describe_freeturn_link(original, None, True), original)
 
-    def test_3x_ui_inbounds_export_in_ascending_id_order(self):
-        newest = {**VLESS, "id": 13, "remark": "Second"}
-        first = {**HYSTERIA, "id": 12, "remark": "First"}
-        links = personal_links([newest, first], EMAIL, "vpn.example.com")
-        self.assertEqual([urlsplit(uri).fragment for uri in links], ["First", "Second"])
-        listed, = client_list([newest, first])
-        self.assertEqual([entry["remark"] for entry in listed["inbounds"]], ["First", "Second"])
+    def test_3x_ui_inbounds_export_by_descending_sort_order_then_ascending_id(self):
+        rows = [
+            {**VLESS, "id": 2, "sortOrder": 0, "sort": "1", "remark": "Fourth"},
+            {**HYSTERIA, "id": 13, "sortOrder": 2, "remark": "Third"},
+            {**VLESS, "id": 20, "sortOrder": "5", "sort": 1, "remark": "First"},
+            {**HYSTERIA, "id": "12", "sort": 2, "remark": "Second"},
+            {**VLESS, "id": 1, "remark": "Fifth"},
+        ]
+        expected = ["First", "Second", "Third", "Fourth", "Fifth"]
+        links = personal_links(rows, EMAIL, "vpn.example.com")
+        self.assertEqual([urlsplit(uri).fragment for uri in links], expected)
+        listed, = client_list(rows)
+        self.assertEqual([entry["remark"] for entry in listed["inbounds"]], expected)
 
     def test_trusttunnel_toml_append_preserves_existing_credentials(self):
         original = '# preserved\n[[client]]\nusername = "bob"\npassword = "original"\n'
