@@ -12,7 +12,11 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: Existing vX.Y.Z tag to build and publish
+        description: Existing vX.Y.Z tag from the SDK update
+        required: true
+        type: string
+      sha:
+        description: Commit validated and pushed by the SDK update
         required: true
         type: string
     secrets:
@@ -29,22 +33,27 @@ on:
       GPR_KEY:
         required: true
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  BUILD_TOOLS_VERSION: '36.0.0'
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
+    permissions:
+      contents: read
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       ANDROID_NDK_VERSION: '28.2.13676358'
       GOTOOLCHAIN: local
       GOFLAGS: '-p=2'
@@ -52,64 +61,133 @@ jobs:
       - name: Validate release tag
         run: |
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+
+      - name: Verify the tag points to the expected commit
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ -n "$EXPECTED_SHA" ]]; then
+            [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          fi
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.11'
           cache-dependency-path: mihomo-bridge/go.sum
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Build bundled Mihomo bridge
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           (set +o pipefail; yes | "$sdkmanager" --licenses)
-          "$sdkmanager" "platforms;android-35" "build-tools;36.0.0" "ndk;$ANDROID_NDK_VERSION"
+          "$sdkmanager" "platforms;android-35" "build-tools;$BUILD_TOOLS_VERSION" "ndk;$ANDROID_NDK_VERSION"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           bash mihomo-bridge/scripts/build-aar.sh app/libs/mihomo.aar
-      - name: Restore signing key, test and assemble
+
+      - name: Verify SDK isolation, test and assemble with a temporary key
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+          GPR_USER: ${{ secrets.GPR_USER }}
+          GPR_KEY: ${{ secrets.GPR_KEY }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          args=()
+          pinned_version=$(sed -nE 's/^[[:space:]]*versionName = .*\.orElse\("([0-9.]+)"\).*/\1/p' app/build.gradle.kts)
+          if [[ -n "$EXPECTED_SHA" ]]; then
+            [[ "$pinned_version" == "$version" ]]
+          elif [[ "$pinned_version" != "$version" || "$RELEASE_TAG" == v1.0.[01] ]]; then
+            # Preserve the published version codes when rebuilding the original tags.
+            IFS=. read -r major minor patch <<< "$version"
+            (( major <= 2099 && minor <= 999 && patch <= 999 ))
+            code=$((major * 1000000 + minor * 1000 + patch))
+            args=("-PonetapReleaseVersion=$version" "-PonetapReleaseVersionCode=$code")
+          fi
+
+          ./gradlew --no-daemon prepareFreeTurnAar
+          sdk_tag=$(sed -nE 's/^val freeTurnVersion = "(v[0-9.]+)"$/\1/p' app/build.gradle.kts)
+          python3 mihomo-bridge/scripts/verify-aar.py app/libs/mihomo.aar "app/build/freeturn/$sdk_tag/freeturn.aar"
+          env -u CI ./gradlew --no-daemon testDebugUnitTest assembleRelease "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-apks
+          overwrite: true
+          path: app/build/outputs/apk/release/app-*-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-apks
+          path: ${{ runner.temp }}/release-apks
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android signing tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS_VERSION"
+
+      - name: Sign and verify both APKs
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          GPR_USER: ${{ secrets.GPR_USER }}
-          GPR_KEY: ${{ secrets.GPR_KEY }}
         run: |
           : "${RELEASE_KEYSTORE_BASE64:?Missing release keystore secret}"
           : "${RELEASE_STORE_PASSWORD:?Missing release password secret}"
           : "${RELEASE_KEY_ALIAS:?Missing release alias secret}"
           : "${RELEASE_KEY_PASSWORD:?Missing release key password secret}"
           umask 077
-          export RELEASE_STORE_FILE="$RUNNER_TEMP/onetap-release-signing"
-          trap 'rm -f -- "$RELEASE_STORE_FILE"' EXIT
-          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RELEASE_STORE_FILE"
+          keystore=$(mktemp "$RUNNER_TEMP/onetap-release-signing.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset RELEASE_KEYSTORE_BASE64
-          version="${RELEASE_TAG#v}"
-          IFS=. read -r major minor patch <<< "$version"
-          (( major <= 2099 && minor <= 999 && patch <= 999 ))
-          code=$((major * 1000000 + minor * 1000 + patch))
-          bash ./gradlew testDebugUnitTest assembleRelease "-PonetapReleaseVersion=$version" "-PonetapReleaseVersionCode=$code"
-      - name: Verify signature and packaging
-        run: |
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           for abi in arm64-v8a armeabi-v7a; do
-            apk="app/build/outputs/apk/release/app-$abi-release.apk"
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
-            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$apk"
+            input="$RUNNER_TEMP/release-apks/app-$abi-release.apk"
+            name="OneTapVPN-$RELEASE_TAG.apk"
+            if [[ "$abi" == armeabi-v7a ]]; then
+              name="OneTapVPN-$RELEASE_TAG-$abi.apk"
+            fi
+            "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$RELEASE_KEY_ALIAS" \
+              --ks-pass env:RELEASE_STORE_PASSWORD --key-pass env:RELEASE_KEY_PASSWORD \
+              --out "$name" "$input"
+            "$tools/apksigner" verify --verbose "$name"
+            "$tools/zipalign" -c -P 16 -v 4 "$name"
           done
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "OneTapVPN-$RELEASE_TAG.apk"
-          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk"
-      - name: Publish APK
+
+      - name: Publish APKs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           apks=("OneTapVPN-$RELEASE_TAG.apk" "OneTapVPN-$RELEASE_TAG-armeabi-v7a.apk")
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${apks[@]}" --clobber
-          else
-            gh release create "$RELEASE_TAG" "${apks[@]}" --verify-tag --generate-notes
+          release=(--repo "$GITHUB_REPOSITORY")
+          if ! draft=$(gh release view "$RELEASE_TAG" "${release[@]}" --json isDraft --jq .isDraft); then
+            gh release create "$RELEASE_TAG" "${release[@]}" --verify-tag --draft \
+              --title "$RELEASE_TAG" --notes "Обновление приложения."
+            draft=true
+          fi
+          gh release upload "$RELEASE_TAG" "${apks[@]}" "${release[@]}" --clobber
+          if [[ "$draft" == true ]]; then
+            gh release edit "$RELEASE_TAG" "${release[@]}" --draft=false
           fi

@@ -8,18 +8,19 @@
 
 ### Requirement: Плановая и ручная проверка релизов FreeTurn
 
-Workflow `.github/workflows/check-freeturn-release.yml` SHALL запускаться на `main` по расписанию и вручную. Он SHALL сравнивать версию из `app/build.gradle.kts` по SemVer с версией SDK из `gradle.properties` тега последнего стабильного релиза `hackdiaz-dev/turn-proxy-android`. AAR SHALL загружаться из соответствующего стабильного релиза `hackdiaz-dev/free-turn-proxy`.
+Workflow `.github/workflows/check-freeturn-release.yml` SHALL запускаться на `main` по расписанию и вручную. Он SHALL проверять последний стабильный релиз `hackdiaz-dev/turn-proxy-android`. Если AAR публикуется отдельно, workflow сверяет версию из `app/build.gradle.kts` по SemVer с версией SDK из `gradle.properties` тега Android-релиза и загружает AAR из соответствующего стабильного релиза `hackdiaz-dev/free-turn-proxy`.
 
 #### Scenario: Опубликован новый стабильный релиз
 
 - **WHEN** версия стабильного upstream-релиза выше закреплённой
-- **THEN** workflow сверяет SHA-256 по метаданным релиза, проверяет Java/JNI изоляцию и собирает подписанные APK после запуска JVM-тестов
+- **THEN** workflow сверяет SHA-256 по метаданным релиза, проверяет Java/JNI изоляцию и собирает APK с временным ключом после запуска JVM-тестов
 
 #### Scenario: Проверки кандидата прошли
 
 - **WHEN** JVM-тесты и проверки подписанных APK успешны, а `main` соответствует проверенной базе
 - **THEN** workflow атомарно отправляет в `main` коммит с обновлением SDK, `versionCode` на единицу и патч-версии, а также аннотированный тег этой версии
 - **AND** он вызывает workflow публикации для этого тега напрямую через `workflow_call`
+- **AND** постоянный ключ доступен только на этапе подписи APK для публикации
 
 #### Scenario: Проверка кандидата завершилась ошибкой
 
