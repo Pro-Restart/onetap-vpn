@@ -18,7 +18,10 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import (
+    BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MenuButtonWebApp,
+    Message, WebAppInfo,
+)
 
 from build_bundle import MAX_BYTES
 from access_db import AccessDB, DEFAULT_ACCESS_DB, username
@@ -66,7 +69,7 @@ class BotConfig:
             raise ValueError("Missing or invalid bot settings")
         return cls(bot_token, admins, admin_token,
                    base_url(settings.get("BUILDER_API_URL", "http://127.0.0.1:8643"), local_http=True),
-                   base_url(settings.get("PUBLIC_SUB_BASE_URL", "")),
+                   base_url(settings["PUBLIC_SUB_BASE_URL"]) if settings.get("PUBLIC_SUB_BASE_URL") else "",
                    Path(settings.get("ACCESS_DB_PATH", DEFAULT_ACCESS_DB)),
                    username(settings["TG_DEVELOPER_USERNAME"]) if settings.get("TG_DEVELOPER_USERNAME") else None)
 
@@ -125,8 +128,14 @@ def action(label, data):
     return InlineKeyboardButton(text=label, callback_data=data)
 
 
-def menu(admin, has_access, contact=None):
+def miniapp_info(public_base):
+    return WebAppInfo(url=public_base.rstrip("/") + "/webapp/") if public_base else None
+
+
+def menu(admin, has_access, contact=None, webapp=None):
     rows = []
+    if webapp:
+        rows.append(InlineKeyboardButton(text="Открыть OneTap VPN", web_app=webapp))
     if has_access:
         rows.extend((
             action("🔗 Моя подписка (.otvpn)", "subscription"),
@@ -157,13 +166,14 @@ def bot_router(config, api, db, operations):
     router = Router()
     prompts = {}
     errors = (BotError, PanelError, NodeError, OSError, ValueError, sqlite3.Error)
+    webapp = miniapp_info(config.public_base)
 
     async def show(message, user):
         admin, email = await asyncio.to_thread(db.authenticate, user.id, user.username)
         allowed = email is not None and not await asyncio.to_thread(db.blocked, email)
         contact = await asyncio.to_thread(contact_url, config, db)
         await message.answer("Выберите действие." if allowed else "У вашего аккаунта пока нет доступа.",
-                             reply_markup=menu(admin, allowed, contact))
+                             reply_markup=menu(admin, allowed, contact, webapp))
 
     @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE, F.from_user)
     async def start(message: Message):
@@ -213,9 +223,12 @@ def bot_router(config, api, db, operations):
                 if client is None:
                     await message.answer("Подписка пока недоступна.")
                 elif data == "subscription":
-                    await message.answer(f"{config.public_base}/sub/{client.token}.otvpn\n"
-                                         "Скопируйте ссылку.\nВ OneTap VPN нажмите «Вставить».",
-                                         link_preview_options=LinkPreviewOptions(is_disabled=True))
+                    if config.public_base:
+                        await message.answer(f"{config.public_base}/sub/{client.token}.otvpn\n"
+                                             "Скопируйте ссылку.\nВ OneTap VPN нажмите «Вставить».",
+                                             link_preview_options=LinkPreviewOptions(is_disabled=True))
+                    else:
+                        await message.answer("Ссылка пока недоступна. Скачайте файл .otvpn в этом чате.")
                 else:
                     bundle = await asyncio.to_thread(api.bundle, client)
                     _, current = await asyncio.to_thread(db.authenticate, user.id, user.username)
@@ -313,7 +326,15 @@ async def run():
         raise ValueError("Configure a developer contact or add an administrator")
     dispatcher = Dispatcher()
     dispatcher.include_router(bot_router(config, BuilderApi(config), db, AdminOperations.from_env(db)))
-    await dispatcher.start_polling(Bot(config.bot_token), allowed_updates=["message", "callback_query"],
+    bot = Bot(config.bot_token)
+    webapp = miniapp_info(config.public_base)
+    if webapp:
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="OneTap VPN", web_app=webapp))
+        except TelegramAPIError:
+            # Start messages still carry the Web App and chat actions.
+            pass
+    await dispatcher.start_polling(bot, allowed_updates=["message", "callback_query"],
                                    tasks_concurrency_limit=16)
 
 

@@ -9,6 +9,8 @@ import os
 import re
 import secrets
 import ssl
+import sqlite3
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -16,7 +18,7 @@ from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import (
@@ -619,7 +621,7 @@ def background_sync(stop, subscriptions):
         stop.wait(max(0, SYNC_INTERVAL - (monotonic() - started)))
 
 
-def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True, allowed=None):
+def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True, allowed=None, report=None):
     if not any(client["email"] == email for _, _, client in enabled_clients(inbounds)):
         return [], []
     accounts = active_accounts(inbounds) if nodes else {}
@@ -635,11 +637,15 @@ def collect_bundle_links(config, inbounds, email, nodes, *, sync_all=True, allow
         ordered_nodes = sorted(nodes, key=lambda node: node.kind != "freeturn")
         remote = [executor.submit(synchronize_node, node, accounts, email) for node in ordered_nodes]
         links = []
-        for request in remote:
+        for node, request in zip(ordered_nodes, remote):
             result = request.result()
+            if report:
+                report(node, result)
             if result.link is None:
-                raise NodeError("Incomplete personal bundle")
+                continue
             links.append(result.link)
+        if len(links) != len(ordered_nodes):
+            raise NodeError("Incomplete personal bundle")
         return links + local.result(), extra.result()
 
 
@@ -681,7 +687,22 @@ class BundleSubscriptions:
         self.active = {}
         self.access_until = 0
         self.policy_revision = 0
+        self.node_results = {}
         self.executor = ThreadPoolExecutor(max_workers=4)
+
+    def report_node(self, node, result):
+        status = "ok" if result.link and not result.failures else "failed"
+        with self.lock:
+            self.node_results[id(node)] = (status, int(time()))
+
+    def node_status(self):
+        with self.lock:
+            return [
+                {"name": getattr(node, "name", node.kind), "kind": node.kind,
+                 "status": state[0], "checkedAt": state[1]}
+                for node in self.nodes
+                for state in [self.node_results.get(id(node), ("unknown", None))]
+            ]
 
     def refresh_clients(self, *, if_expired=False):
         with self.panel_lock:
@@ -814,7 +835,7 @@ class BundleSubscriptions:
             raise BundleError(HTTPStatus.NOT_FOUND, "Подписка недоступна.")
         try:
             links, extra = collect_bundle_links(self.config, inbounds, email, self.nodes, sync_all=sync_all,
-                                                allowed=self.allowed if self.access else None)
+                                                allowed=self.allowed if self.access else None, report=self.report_node)
         except NodeError:
             raise BundleError(HTTPStatus.BAD_GATEWAY,
                               "Не удалось получить персональные профили со всех узлов. Повторите попытку.") from None
@@ -833,9 +854,15 @@ class BundleSubscriptions:
                               "Не удалось создать бандл. Проверьте конфигурацию генератора.") from None
 
 
-def handler_for(config, panel, nodes=(), *, subscriptions=None):
+def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
     page = (HERE / "bundle-builder.html").read_bytes()
+    webapp_page = (HERE / "miniapp.html").read_text(encoding="utf-8")
     subscriptions = subscriptions or BundleSubscriptions(config, panel, nodes)
+    if miniapp is not None:
+        from telegram_webapp import WebAppError
+
+    get_routes = {"me", "admin/state", "bundle"}
+    post_routes = {"request-access", "admin/grant", "admin/revoke", "admin/rename"}
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -845,14 +872,14 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
         def log_message(self, *_):
             pass
 
-        def respond(self, status, body, content_type, **headers):
+        def respond(self, status, body, content_type, *, policy="frame-ancestors 'none'", **headers):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", policy)
             for name, value in headers.items():
                 self.send_header(name.replace("_", "-"), value)
             self.end_headers()
@@ -873,6 +900,15 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
             subscription = re.fullmatch(r"/sub/([0-9a-f]{64})\.otvpn", self.path)
             if self.path in {"/", "/bundle-builder.html"}:
                 self.respond(HTTPStatus.OK, page, "text/html; charset=utf-8")
+            elif self.path in {"/webapp", "/webapp/"}:
+                nonce = secrets.token_urlsafe(24)
+                policy = (f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org/js/telegram-web-app.js; "
+                          "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                          "frame-ancestors https://web.telegram.org https://*.telegram.org")
+                self.respond(HTTPStatus.OK, webapp_page.replace("__SCRIPT_NONCE__", nonce).encode(),
+                             "text/html; charset=utf-8", policy=policy)
+            elif self.path.startswith("/webapp/api/"):
+                self.webapp_api(self.path.removeprefix("/webapp/api/"), get_routes)
             elif self.path in {"/api/clients", "/api/bot/clients"}:
                 if self.authorized():
                     try:
@@ -884,11 +920,15 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
                             clients = telegram_clients(inbounds, clients)
                         self.json_response(HTTPStatus.OK, {"clients": clients})
             elif subscription:
-                self.send_bundle(lambda: subscriptions.get(subscription[1]), "config")
+                self.send_bundle(lambda: subscriptions.get(subscription[1]), "config",
+                                 Access_Control_Allow_Origin="https://web.telegram.org")
             else:
                 self.json_response(HTTPStatus.NOT_FOUND, {"error": "Страница не найдена."})
 
         def do_POST(self):
+            if self.path.startswith("/webapp/api/"):
+                self.webapp_api(self.path.removeprefix("/webapp/api/"), post_routes)
+                return
             if self.path != "/api/build":
                 self.json_response(HTTPStatus.NOT_FOUND, {"error": "Страница не найдена."})
                 return
@@ -915,7 +955,53 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
                 return
             self.send_bundle(lambda: subscriptions.build(email, password), email)
 
-        def send_bundle(self, build, filename):
+        def webapp_body(self):
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0])
+                    or not 0 < int(lengths[0]) <= REQUEST_LIMIT
+                    or self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding")):
+                raise ValueError()
+            payload = json.loads(self.rfile.read(int(lengths[0])))
+            if not isinstance(payload, dict):
+                raise ValueError()
+            return payload
+
+        def webapp_api(self, route, routes):
+            if route not in routes:
+                self.json_response(HTTPStatus.NOT_FOUND, {"error": "Страница не найдена."})
+                return
+            if miniapp is None:
+                self.json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Mini App пока не настроено."})
+                return
+            try:
+                headers = self.headers.get_all("X-Telegram-Init-Data", [])
+                if len(headers) != 1:
+                    raise WebAppError(HTTPStatus.UNAUTHORIZED, "Откройте OneTap VPN через Telegram.")
+                user, admin, email = miniapp.identity(headers[0])
+                if route.startswith("admin/") and not admin:
+                    raise WebAppError(HTTPStatus.FORBIDDEN, "Требуются права администратора.")
+                if route == "bundle":
+                    if not email:
+                        raise WebAppError(HTTPStatus.FORBIDDEN, "Подписка недоступна.")
+                    self.send_bundle(lambda: subscriptions.get(subscriptions.token(email)), "config")
+                    return
+                if route == "me":
+                    result = miniapp.me(user, admin, email)
+                elif route == "admin/state":
+                    result = miniapp.admin_state()
+                else:
+                    payload = self.webapp_body()
+                    result = (miniapp.request_access(user, email) if route == "request-access"
+                              else miniapp.mutate(route.removeprefix("admin/"), payload))
+                self.json_response(HTTPStatus.OK, result)
+            except WebAppError as error:
+                self.json_response(error.status, {"error": str(error)})
+            except (ValueError, RecursionError):
+                self.json_response(HTTPStatus.BAD_REQUEST, {"error": "Некорректный запрос."})
+            except (OSError, sqlite3.Error):
+                self.json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Сервис временно недоступен."})
+
+        def send_bundle(self, build, filename, **headers):
             try:
                 bundle = build()
             except PanelError:
@@ -924,7 +1010,8 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
             except BundleError as error:
                 self.json_response(error.status, {"error": str(error)})
                 return
-            self.respond(HTTPStatus.OK, bundle, "application/octet-stream", Content_Disposition=attachment(filename))
+            self.respond(HTTPStatus.OK, bundle, "application/octet-stream", Content_Disposition=attachment(filename),
+                         **headers)
 
         def panel_failure(self):
             self.json_response(HTTPStatus.BAD_GATEWAY, {"error": "Не удалось получить данные из панели 3x-ui."})
@@ -933,16 +1020,21 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
 
 
 def main():
+    from telegram_webapp import MiniApp
+
     try:
         config = Config.from_env()
         nodes = load_remote_nodes(config.remote_nodes_file)
-    except (ValueError, OSError):
+        settings = environment()
+        panel = XuiPanel(config)
+        access = AccessDB(settings.get("ACCESS_DB_PATH", DEFAULT_ACCESS_DB))
+        subscriptions = BundleSubscriptions(config, panel, nodes, access=access)
+        miniapp = MiniApp.from_settings(settings, subscriptions, panel, nodes)
+    except (ValueError, OSError, sqlite3.Error):
         raise SystemExit("Check tools/.env and the configured remote nodes file.") from None
-    panel = XuiPanel(config)
     stop = Event()
-    access = AccessDB(environment().get("ACCESS_DB_PATH", DEFAULT_ACCESS_DB))
-    subscriptions = BundleSubscriptions(config, panel, nodes, access=access)
-    with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, panel, subscriptions=subscriptions)) as server:
+    handler = handler_for(config, panel, nodes, subscriptions=subscriptions, miniapp=miniapp)
+    with ThreadingHTTPServer(("127.0.0.1", 8643), handler) as server:
         worker = Thread(target=background_sync, args=(stop, subscriptions), daemon=True)
         worker.start()
         print("Bundle builder listening on http://127.0.0.1:8643", flush=True)
@@ -957,4 +1049,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["xui_bundle_server"] = sys.modules[__name__]
     main()

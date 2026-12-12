@@ -18,7 +18,9 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.types import Update
 
-from tg_bot import BotConfig, BuilderApi, bot_router, contact_url, menu
+from tg_bot import BotConfig, BuilderApi, bot_router, contact_url, menu, miniapp_info
+from telegram_webapp import MAX_AGE, verify_init_data
+from test_xui_bundle_server import signed_init_data
 from trusttunnel_credentials import rename_credentials
 from xui_bundle_server import BundleError, BundleSubscriptions, Config, client_list, handler_for, personal_links, subscription_token
 
@@ -237,6 +239,22 @@ class TelegramBotTest(unittest.TestCase):
         self.assertEqual(self.db.take_request("synthetic", 101)["tg_username"], "alice")
         self.assertIsNone(self.db.take_request("synthetic", 101))
 
+    def test_init_data_hmac_authenticates_user_and_rejects_tampering_and_expiration(self):
+        token = "123456:synthetic-token"
+        now = 1760000000
+        valid = signed_init_data(token, 202, "Alice", now - MAX_AGE)
+        user = verify_init_data(valid, token, now=now)
+        self.assertEqual((user.id, user.username), (202, "alice"))
+        for data in (
+            valid.replace("Alice", "Mallory"), valid + "&auth_date=1", valid + "&hash=" + "0" * 64,
+            valid.rsplit("hash=", 1)[0] + "hash=" + "0" * 64,
+            signed_init_data(token, 202, "Alice", now - MAX_AGE - 1),
+            signed_init_data(token, 202, "Alice", now + 1),
+            signed_init_data("123456:wrong-token", 202, "Alice", now),
+        ):
+            with self.assertRaises(ValueError):
+                verify_init_data(data, token, now=now)
+
     def test_denied_start_sends_contact_markup_in_a_private_chat(self):
         self.db.add_admin("developer")
         db, config = self.db, self.config
@@ -265,6 +283,8 @@ class TelegramBotTest(unittest.TestCase):
                        "text": "/start"}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, "message": message}))
             self.assertEqual(len(capture.calls), 1)
-            self.assertEqual(capture.calls[0].reply_markup.inline_keyboard[0][0].url, "https://t.me/developer")
+            buttons = capture.calls[0].reply_markup.inline_keyboard
+            self.assertEqual(buttons[0][0].web_app, miniapp_info(config.public_base))
+            self.assertEqual(buttons[1][0].url, "https://t.me/developer")
 
         asyncio.run(dispatch())

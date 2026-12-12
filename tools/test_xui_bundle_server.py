@@ -1,6 +1,7 @@
 import base64
 import gzip
 import hashlib
+import hmac
 import json
 import threading
 import tomllib
@@ -13,11 +14,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from access_db import AccessDB
 from build_bundle import APP_KEY, ITERATIONS
 from remote_nodes import (
     NodeError, NodeSync, RemoteNode, describe_freeturn_link, freeturn_name, load_remote_nodes, parse_freeturn_reply,
@@ -75,7 +77,126 @@ def cleartext(bundle, password=""):
     return gzip.decompress(AESGCM(key).decrypt(header[23:35], bundle[35:], header)).decode()
 
 
+def signed_init_data(token, user_id, name, auth_date):
+    fields = {"user": json.dumps({"id": user_id, "username": name}, separators=(",", ":")),
+              "auth_date": str(auth_date), "query_id": "synthetic",
+              "signature": "synthetic-ed25519-field"}
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    payload = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
+    return urlencode({**fields, "hash": hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()})
+
+
 class BundleServerTest(unittest.TestCase):
+    def test_miniapp_routes_require_signed_identity_and_enforce_admin_actions_and_access(self):
+        from time import time
+        from telegram_webapp import MiniApp
+
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token")
+        bot_token = "123456:synthetic"
+        panel = SimpleNamespace(inbounds=lambda: [VLESS])
+        notices = []
+        mutations = []
+        with TemporaryDirectory() as temp:
+            db = AccessDB(Path(temp) / "access.db")
+            db.add_admin("owner")
+            subscriptions = BundleSubscriptions(config, panel, access=db)
+            self.addCleanup(subscriptions.executor.shutdown)
+            operations = SimpleNamespace(
+                grant=lambda name, email: (mutations.append(("grant", name, email)), db.grant(name, email)),
+                revoke=lambda name: (mutations.append(("revoke", name)), db.begin_revoke(name)),
+                rename=lambda old, new: mutations.append(("rename", old, new)),
+            )
+            webapp = MiniApp(db, subscriptions, operations, bot_token=bot_token,
+                             public_base="https://vpn.example.com/api_v3/keygen", developer="owner",
+                             notify=lambda *args: notices.append(args) or True)
+            with running(handler_for(config, panel, subscriptions=subscriptions, miniapp=webapp)) as api:
+                root = api + "/webapp/api/"
+                now = int(time())
+                owner = signed_init_data(bot_token, 101, "Owner", now)
+                user = signed_init_data(bot_token, 202, "Alice", now)
+
+                def call(path, signed=None, body=None):
+                    headers = {"X-Telegram-Init-Data": signed} if signed else {}
+                    if body is not None:
+                        headers["Content-Type"] = "application/json"
+                    return urlopen(Request(root + path, headers=headers,
+                                           data=json.dumps(body).encode() if body is not None else None))
+
+                def refused(code, path, signed=None, body=None):
+                    with self.assertRaises(HTTPError) as error:
+                        call(path, signed, body)
+                    with error.exception as response:
+                        self.assertEqual(response.code, code)
+
+                for suffix in ("", "/"):
+                    with urlopen(api + "/webapp" + suffix) as page:
+                        data = page.read()
+                        self.assertIn(b"telegram-web-app.js", data)
+                        self.assertNotIn(bot_token.encode(), data)
+                        self.assertNotIn(b"__SCRIPT_NONCE__", data)
+                        self.assertIn("frame-ancestors https://web.telegram.org", page.headers["Content-Security-Policy"])
+                refused(401, "me")
+                refused(401, "me", user.replace("Alice", "Owner"))
+                refused(401, "me", signed_init_data(bot_token, 202, "Alice", now - 86401))
+                with call("me", owner) as response:
+                    self.assertTrue(json.load(response)["isAdmin"])
+                with call("me", user) as response:
+                    me = json.load(response)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertFalse(me["hasAccess"])
+                    self.assertIsNone(me["subscriptionUrl"])
+                    self.assertEqual(me["contactUrl"], "https://t.me/owner")
+                self.assertEqual(db.user("alice")["tg_user_id"], 202)
+                refused(403, "bundle", user)
+                refused(403, "admin/state", user)
+                for route in ("grant", "revoke", "rename"):
+                    refused(403, "admin/" + route, user, {})
+                with call("request-access", user, {}) as response:
+                    self.assertEqual(json.load(response)["status"], "sent")
+                with call("request-access", user, {}) as response:
+                    self.assertEqual(json.load(response)["status"], "pending")
+                self.assertEqual(len(notices), 1)
+                self.assertEqual(notices[0][:2], (101, "alice"))
+                with call("admin/state", owner) as response:
+                    before = json.load(response)
+                    self.assertEqual(before["freeClients"], [EMAIL])
+                    self.assertEqual(before["panel"], "available")
+                with call("admin/grant", owner, {"username":"@Alice", "clientEmail":EMAIL}) as response:
+                    self.assertEqual(json.load(response)["status"], "ok")
+                with call("me", user) as response:
+                    me = json.load(response)
+                    self.assertTrue(me["hasAccess"])
+                    self.assertEqual(me["clientEmail"], EMAIL)
+                    self.assertTrue(me["subscriptionUrl"].startswith("https://vpn.example.com/api_v3/keygen/sub/"))
+                    self.assertTrue(me["androidUrl"].endswith("/releases/latest"))
+                with call("bundle", user) as response:
+                    self.assertTrue(response.read().startswith(b"OTVPN1"))
+                    self.assertIn("config.otvpn", response.headers["Content-Disposition"])
+                    self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+                public_path = urlsplit(me["subscriptionUrl"]).path.rsplit("/sub/", 1)[1]
+                with urlopen(api + "/sub/" + public_path) as response:
+                    self.assertEqual(response.headers["Access-Control-Allow-Origin"], "https://web.telegram.org")
+                    self.assertTrue(response.read().startswith(b"OTVPN1"))
+                with call("admin/rename", owner, {"oldClientName":EMAIL, "newClientName":"new"}) as response:
+                    self.assertEqual(json.load(response)["status"], "ok")
+                with call("admin/revoke", owner, {"username":"alice"}) as response:
+                    self.assertEqual(json.load(response)["status"], "ok")
+                refused(403, "bundle", user)
+                refused(404, "admin/reset", owner, {})
+                self.assertEqual(mutations, [("grant", "alice", EMAIL), ("rename", EMAIL, "new"), ("revoke", "alice")])
+
+    def test_miniapp_node_state_records_last_synchronization_without_exposing_credentials(self):
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token")
+        node = SimpleNamespace(name="Synthetic node", kind="trusttunnel", synchronize=lambda *_: NodeSync("tt://synthetic"))
+        subscriptions = BundleSubscriptions(config, SimpleNamespace(inbounds=lambda: [VLESS]), [node])
+        self.addCleanup(subscriptions.executor.shutdown)
+        self.assertEqual(subscriptions.node_status()[0]["status"], "unknown")
+        subscriptions.build(EMAIL, "")
+        status = subscriptions.node_status()[0]
+        self.assertEqual(set(status), {"name", "kind", "status", "checkedAt"})
+        self.assertEqual(status["status"], "ok")
+        self.assertGreater(status["checkedAt"], 0)
+
     def test_legacy_provision_uses_every_requested_inbound_and_protocol_flow(self):
         config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"synthetic-token")
         panel = XuiPanel(config)

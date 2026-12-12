@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>OneTap VPN</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root { color-scheme: dark; --bg:#0e1220; --surface:#181f30; --text:#edf4fd; --muted:#a9bad0;
+          --accent:#66e8cf; --button-text:#082821; --border:color-mix(in srgb,var(--text) 17%,transparent); }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  main { width:min(100%,36rem); margin:auto; padding:24px 16px calc(24px + env(safe-area-inset-bottom)); }
+  h1 { margin:0 0 16px; font-size:clamp(26px,7vw,34px); letter-spacing:-.04em; }
+  h2 { font-size:1.13rem; margin:0; }
+  p { margin:0; }
+  nav,.actions { display:flex; flex-wrap:wrap; gap:8px; }
+  nav { margin-bottom:16px; }
+  section,form,article { display:grid; gap:12px; }
+  .card { padding:16px; background:var(--surface); border:1px solid var(--border); border-radius:18px; }
+  .muted, small { color:var(--muted); }
+  .key { width:100%; min-width:0; text-overflow:ellipsis; }
+  .status { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .status::before { content:""; width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .status.active::before { background:#28cda2; }
+  button,input,select { font:inherit; border:1px solid var(--border); border-radius:11px; }
+  input,select { padding:10px; background:var(--bg); color:inherit; width:100%; }
+  button { min-height:44px; padding:8px 13px; background:var(--bg); color:inherit; cursor:pointer; }
+  button.primary,button[aria-pressed="true"] { background:var(--accent); color:var(--button-text); border-color:transparent; font-weight:650; }
+  button:disabled { opacity:.55; cursor:wait; }
+  button.danger { color:var(--text); border-color:#ac6270; }
+  button:focus-visible,input:focus-visible,select:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  label { display:grid; gap:4px; }
+  ul { display:grid; gap:8px; padding:0; margin:0; list-style:none; }
+  li { border-top:1px solid var(--border); padding-top:9px; overflow-wrap:anywhere; }
+  li .actions { margin-top:7px; }
+  #message { margin-bottom:12px; min-height:1.5em; overflow-wrap:anywhere; }
+  dialog { width:min(calc(100% - 32px),25rem); color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:18px; padding:16px; }
+  dialog::backdrop { background:#0009; }
+</style>
+</head>
+<body>
+<main>
+  <h1>OneTap VPN</h1>
+  <nav id="tabs" aria-label="Разделы" hidden>
+    <button id="userTab" type="button" aria-pressed="true">Моя подписка</button>
+    <button id="adminTab" type="button" aria-pressed="false">Админ-панель</button>
+  </nav>
+  <p id="message" class="muted" role="status" aria-live="polite">Проверяем доступ…</p>
+  <section id="userPanel" hidden>
+    <article id="subscription" class="card" hidden>
+      <p class="status active">Подписка активна</p>
+      <h2>Персональная подписка .otvpn</h2>
+      <input id="link" class="key" type="text" aria-label="Ссылка подписки" readonly>
+      <button id="copy" class="primary" type="button">Скопировать ссылку</button>
+      <button id="download" type="button">Скачать файл .otvpn</button>
+      <button id="android" type="button">Скачать приложение (Android)</button>
+    </article>
+    <article id="denied" class="card" hidden>
+      <p class="status">Доступ ещё не выдан</p>
+      <p class="muted">Запросите доступ у администратора. После одобрения здесь появится ваша подписка.</p>
+      <button id="request" class="primary" type="button">📨 Запросить доступ</button>
+      <button id="contact" type="button" hidden>✉️ Написать разработчику</button>
+      <button id="recheck" type="button">Проверить доступ</button>
+    </article>
+  </section>
+  <section id="adminPanel" hidden>
+    <form id="grantForm" class="card">
+      <h2>Выдать доступ</h2>
+      <label>Telegram @username <input id="username" required maxlength="33" placeholder="@username" autocomplete="off"></label>
+      <label>Клиент 3x-ui <select id="client"></select></label>
+      <button class="primary" type="submit">Выдать доступ</button>
+    </form>
+    <article class="card">
+      <div class="actions"><h2>Пользователи</h2><button id="refresh" type="button">Обновить</button></div>
+      <ul id="users"></ul>
+    </article>
+    <article class="card"><h2>Узлы</h2><ul id="nodes"></ul></article>
+  </section>
+</main>
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmText"></p>
+    <label id="renameLabel">Новое имя клиента <input id="newName" maxlength="256"></label>
+    <div class="actions">
+      <button value="cancel" formnovalidate>Отмена</button>
+      <button id="confirmAction" class="primary" value="apply">Подтвердить</button>
+    </div>
+  </form>
+</dialog>
+<script nonce="__SCRIPT_NONCE__">
+(() => {
+  const tg = window.Telegram?.WebApp;
+  const el = (id) => document.getElementById(id);
+  const message = (text) => { el("message").textContent = text; };
+  const base = location.pathname.replace(/\/$/, "") + "/api/";
+  let busy = false;
+  let me;
+  let pendingAction;
+  const request = async (path, body) => {
+    const headers = {"X-Telegram-Init-Data": tg.initData};
+    const options = {headers, credentials:"omit", cache:"no-store", redirect:"error"};
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      options.method = "POST";
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch(base + path, options);
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.error || "Не удалось выполнить запрос.");
+    }
+    return response;
+  };
+  const act = async (callback) => {
+    if (busy) return;
+    busy = true;
+    try { await callback(); }
+    catch (error) { message(error.message || "Не удалось выполнить запрос."); }
+    finally { busy = false; }
+  };
+  function setTheme() {
+    const theme = tg?.themeParams || {};
+    for (const [css,key] of Object.entries({
+      "--bg":"bg_color","--surface":"secondary_bg_color","--text":"text_color","--muted":"hint_color",
+      "--accent":"button_color","--button-text":"button_text_color"
+    })) {
+      if (/^#[0-9a-f]{6}$/i.test(theme[key] || "")) document.documentElement.style.setProperty(css, theme[key]);
+    }
+    document.documentElement.style.colorScheme = tg?.colorScheme === "light" ? "light" : "dark";
+  }
+  const tab = (admin) => {
+    el("userPanel").hidden = admin;
+    el("adminPanel").hidden = !admin;
+    el("userTab").setAttribute("aria-pressed", String(!admin));
+    el("adminTab").setAttribute("aria-pressed", String(admin));
+  };
+  async function loadMe() {
+    me = await (await request("me")).json();
+    el("tabs").hidden = !me.isAdmin;
+    el("subscription").hidden = !me.hasAccess;
+    el("denied").hidden = me.hasAccess;
+    el("link").value = me.subscriptionUrl || "";
+    el("contact").hidden = !me.contactUrl;
+    tab(false);
+    message("");
+  }
+  function button(label, fn, danger = false) {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = label;
+    if (danger) element.className = "danger";
+    element.addEventListener("click", fn);
+    return element;
+  }
+  function confirm(action, user) {
+    pendingAction = {action,user};
+    const rename = action === "rename";
+    el("confirmTitle").textContent = rename ? "Переименовать клиента" : "Отозвать доступ";
+    el("confirmText").textContent = rename ? user.clientEmail : "Подписка будет закрыта, а учётные данные удалены с серверов.";
+    el("renameLabel").hidden = !rename;
+    el("newName").required = rename;
+    el("newName").value = "";
+    el("confirm").returnValue = "";
+    el("confirm").showModal();
+  }
+  async function loadAdmin() {
+    const state = await (await request("admin/state")).json();
+    el("client").replaceChildren(new Option("Создать нового клиента", ""), ...state.freeClients.map(name => new Option(name,name)));
+    el("users").replaceChildren();
+    for (const user of state.users) {
+      const item = document.createElement("li");
+      item.textContent = "@" + user.username + (user.clientEmail ? " · " + user.clientEmail : "");
+      const status = document.createElement("small");
+      status.textContent = user.hasAccess ? " · Доступ есть" : user.revokePending ? " · Удаление не завершено" : " · Доступ закрыт";
+      item.append(status);
+      if (user.hasAccess || user.revokePending) {
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        if (user.hasAccess && user.clientEmail) actions.append(button("Переименовать", () => confirm("rename",user)));
+        actions.append(button(user.revokePending ? "Повторить удаление" : "Отозвать доступ", () => confirm("revoke",user),true));
+        item.append(actions);
+      }
+      el("users").append(item);
+    }
+    const labels = {ok:"синхронизация прошла",failed:"ошибка синхронизации",unknown:"ещё не проверен"};
+    const nodeLine = (text) => { const li = document.createElement("li"); li.textContent = text; return li; };
+    el("nodes").replaceChildren(nodeLine("3x-ui · " + (state.panel === "available" ? "доступна" : "нет ответа")),
+      ...state.nodes.map(node => nodeLine(node.name + " · " + (labels[node.status] || labels.unknown)
+        + (node.checkedAt ? " · " + new Date(node.checkedAt * 1000).toLocaleString() : ""))));
+  }
+  el("userTab").onclick = () => tab(false);
+  el("adminTab").onclick = () => act(async () => { await loadAdmin(); tab(true); });
+  el("refresh").onclick = () => act(loadAdmin);
+  el("recheck").onclick = () => act(loadMe);
+  el("copy").onclick = () => act(async () => {
+    try { await navigator.clipboard.writeText(me.subscriptionUrl); }
+    catch {
+      el("link").focus();
+      el("link").select();
+      if (!document.execCommand("copy")) { message("Ссылка выделена. Скопируйте её вручную."); return; }
+    }
+    message("Ссылка скопирована.");
+  });
+  el("download").onclick = () => act(async () => {
+    if (tg.isVersionAtLeast?.("8.0") && typeof tg.downloadFile === "function") {
+      tg.downloadFile({url:me.subscriptionUrl, file_name:"config.otvpn"});
+      return;
+    }
+    const blob = await (await request("bundle")).blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url; link.download = "config.otvpn";
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+  el("android").onclick = () => tg.openLink(me.androidUrl);
+  el("contact").onclick = () => {
+    if (me.contactUrl.startsWith("https://t.me/")) tg.openTelegramLink(me.contactUrl);
+    else location.href = me.contactUrl;
+  };
+  el("request").onclick = () => act(async () => {
+    const result = await (await request("request-access", {})).json();
+    if (result.status === "active") await loadMe();
+    else message(result.status === "pending" ? "Запрос уже ожидает рассмотрения." : "Запрос отправлен.");
+  });
+  el("grantForm").onsubmit = (event) => {
+    event.preventDefault();
+    act(async () => {
+      await request("admin/grant", {username:el("username").value.trim(),clientEmail:el("client").value || null});
+      el("username").value = "";
+      await loadAdmin();
+      message("Доступ выдан.");
+    });
+  };
+  el("confirm").onclose = () => {
+    if (el("confirm").returnValue !== "apply" || !pendingAction) return;
+    const {action,user} = pendingAction;
+    const payload = action === "revoke" ? {username:user.username}
+      : {oldClientName:user.clientEmail,newClientName:el("newName").value.trim()};
+    act(async () => {
+      try { await request("admin/" + action, payload); message("Готово."); }
+      finally { await loadAdmin(); }
+    });
+  };
+  if (!tg?.initData) { message("Откройте OneTap VPN через меню бота в Telegram."); return; }
+  setTheme();
+  tg.onEvent("themeChanged",setTheme);
+  tg.ready();
+  tg.expand();
+  act(loadMe);
+})();
+</script>
+</body>
+</html>

@@ -118,6 +118,13 @@ class AccessDB:
         with self.connection() as db:
             return db.execute("SELECT * FROM admins ORDER BY tg_username").fetchall()
 
+    def register_telegram(self, telegram_id, name):
+        if not valid_id(telegram_id) or name is None:
+            return
+        with self.connection(True) as db:
+            db.execute("INSERT OR IGNORE INTO users VALUES (?, ?, NULL, 0, CURRENT_TIMESTAMP)",
+                       (username(name), telegram_id))
+
     def users(self):
         with self.connection() as db:
             return db.execute("SELECT * FROM users ORDER BY tg_username").fetchall()
@@ -183,6 +190,10 @@ class AccessDB:
     def revocation_pending(self, name):
         with self.connection() as db:
             return db.execute("SELECT 1 FROM revocations WHERE pending_username=?", (username(name),)).fetchone() is not None
+
+    def pending_revocations(self):
+        with self.connection() as db:
+            return {row[0] for row in db.execute("SELECT pending_username FROM revocations WHERE pending_username IS NOT NULL")}
 
     def blocked(self, email):
         with self.connection() as db:

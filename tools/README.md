@@ -133,16 +133,22 @@ sudo systemctl enable --now onetap-bundle-bot
 
 ## Caddy
 
-Добавьте в HTTPS-сайт Caddy следующие маршруты. Форма, API и подписки доступны под одним префиксом, а к Python приходят пути `/`, `/api/*` и `/sub/*`.
+Добавьте в HTTPS-сайт Caddy следующие маршруты. Существующий `handle_path` проксирует форму, Mini App, API и подписки, убирая префикс перед передачей Python. Если включён access log, исключите запросы с данными авторизации из него. [Директива Caddy log_skip](https://caddyserver.com/docs/caddyfile/directives/log_skip).
 
 ```caddyfile
 redir /api_v3/keygen /api_v3/keygen/ 308
+@private_vpn path /api_v3/keygen/sub/* /api_v3/keygen/webapp/api/*
+log_skip @private_vpn
 handle_path /api_v3/keygen/* {
     reverse_proxy 127.0.0.1:8643
 }
 ```
 
 Открывайте `https://<ваш-домен>/api_v3/keygen/`. В показанном режиме Caddy завершает HTTPS, Python слушает только IPv4 loopback.
+
+Для Mini App задайте одинаковые `TG_BOT_TOKEN`, `PUBLIC_SUB_BASE_URL` и `ACCESS_DB_PATH` в службах бота и генератора. `PUBLIC_SUB_BASE_URL` должен включать внешний префикс, например `https://vpn.example.com/api_v3/keygen`. После обновления файлов перезапустите обе службы. В Telegram отправьте боту `/start` и нажмите «Открыть OneTap VPN» либо используйте кнопку меню. Страница открывается по `/api_v3/keygen/webapp/`, запросы идут под `/api_v3/keygen/webapp/api/`.
+
+API проверяет подписанные Telegram данные из заголовка `X-Telegram-Init-Data` и принимает их в течение 24 часов. После истечения срока откройте Mini App снова. Mini App показывает доступ к подписке, а сводка узлов — результат последней синхронизации, если она была. Запрос доступа приходит администраторам в чат с кнопками одобрения и отказа. Учётные данные бота и заголовок авторизации не должны попадать в журналы прокси. [Проверка Telegram initData](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app).
 
 Выберите пользователя в форме и скопируйте «Ссылку подписки (.otvpn)». Ссылка сама даёт доступ к профилям клиента. Передавайте её только клиенту и исключите пути подписок (в примере `/api_v3/keygen/sub/*`) из журналов Caddy и других прокси. Смена `ADMIN_TOKEN` отзывает все ранее выданные ссылки.
 
