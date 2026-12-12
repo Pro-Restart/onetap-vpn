@@ -71,6 +71,15 @@ class Panel:
 
 
 class TelegramBotTest(unittest.TestCase):
+    def test_miniapp_url_is_versioned_by_html_modification_time(self):
+        with patch("tg_bot.os.path.getmtime", side_effect=[1734030000.9, 1734030001.1]) as mtime:
+            self.assertIsNone(miniapp_info(""))
+            self.assertEqual(miniapp_info("https://example.com/keygen/").url,
+                             "https://example.com/keygen/webapp/?v=1734030000")
+            self.assertTrue(miniapp_info("https://example.com/keygen").url.endswith("?v=1734030001"))
+        self.assertEqual(mtime.call_count, 2)
+        self.assertEqual(mtime.call_args.args[0].name, "miniapp.html")
+
     def setUp(self):
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)

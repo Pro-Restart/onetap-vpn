@@ -872,11 +872,11 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
         def log_message(self, *_):
             pass
 
-        def respond(self, status, body, content_type, *, policy="frame-ancestors 'none'", **headers):
+        def respond(self, status, body, content_type, *, policy="frame-ancestors 'none'", cache_control="no-store", **headers):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy", policy)
@@ -900,13 +900,14 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None, miniapp=None):
             subscription = re.fullmatch(r"/sub/([0-9a-f]{64})\.otvpn", self.path)
             if self.path in {"/", "/bundle-builder.html"}:
                 self.respond(HTTPStatus.OK, page, "text/html; charset=utf-8")
-            elif self.path in {"/webapp", "/webapp/"}:
+            elif self.path.partition("?")[0] in {"/webapp", "/webapp/"}:
                 nonce = secrets.token_urlsafe(24)
                 policy = (f"default-src 'none'; script-src 'nonce-{nonce}' https://telegram.org/js/telegram-web-app.js; "
                           "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; "
                           "frame-ancestors https://web.telegram.org https://*.telegram.org")
                 self.respond(HTTPStatus.OK, webapp_page.replace("__SCRIPT_NONCE__", nonce).encode(),
-                             "text/html; charset=utf-8", policy=policy)
+                             "text/html; charset=utf-8", policy=policy,
+                             cache_control="no-store, no-cache, must-revalidate, max-age=0", Pragma="no-cache")
             elif self.path.startswith("/webapp/api/"):
                 self.webapp_api(self.path.removeprefix("/webapp/api/"), get_routes)
             elif self.path in {"/api/clients", "/api/bot/clients"}:

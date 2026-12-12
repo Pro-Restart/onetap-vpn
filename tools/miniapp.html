@@ -25,11 +25,10 @@
   .status { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
   .status::before { content:""; width:9px; height:9px; border-radius:50%; background:var(--muted); }
   .status.active::before { background:#28cda2; }
-  button,input,select,.launch { font:inherit; border:1px solid var(--border); border-radius:11px; }
+  button,input,select { font:inherit; border:1px solid var(--border); border-radius:11px; }
   input,select { padding:10px; background:var(--bg); color:inherit; width:100%; }
   button { min-height:44px; padding:8px 13px; background:var(--bg); color:inherit; cursor:pointer; }
-  button.primary,button[aria-pressed="true"],.launch { background:var(--accent); color:var(--button-text); border-color:transparent; font-weight:650; }
-  .launch { min-height:44px; padding:8px 13px; text-align:center; text-decoration:none; }
+  button.primary,button[aria-pressed="true"] { background:var(--accent); color:var(--button-text); border-color:transparent; font-weight:650; }
   button:disabled { opacity:.55; cursor:wait; }
   button.danger { color:var(--text); border-color:#ac6270; }
   button:focus-visible,input:focus-visible,select:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
@@ -55,8 +54,7 @@
       <p class="status active">Подписка активна</p>
       <h2>Персональная подписка .otvpn</h2>
       <input id="link" class="key" type="text" aria-label="Ссылка подписки" readonly>
-      <a id="openKyssnet" class="launch" hidden>🚀 Открыть в Kyssnet</a>
-      <button id="copy" type="button">Скопировать ссылку</button>
+      <button id="openKyssnet" class="primary" type="button" hidden>📋 Скопировать подписку для Kyssnet</button>
       <button id="download" type="button">Скачать файл .otvpn</button>
       <button id="android" type="button">Скачать приложение (Android)</button>
     </article>
@@ -147,9 +145,6 @@
     el("denied").hidden = me.hasAccess;
     el("link").value = me.subscriptionUrl || "";
     el("openKyssnet").hidden = !me.subscriptionUrl;
-    if (me.subscriptionUrl) el("openKyssnet").href =
-      location.origin + "/api_v3/keygen/open.html?url=" + encodeURIComponent(me.subscriptionUrl);
-    else el("openKyssnet").removeAttribute("href");
     el("contact").hidden = !me.contactUrl;
     tab(false);
     message("");
@@ -202,14 +197,24 @@
   el("adminTab").onclick = () => act(async () => { await loadAdmin(); tab(true); });
   el("refresh").onclick = () => act(loadAdmin);
   el("recheck").onclick = () => act(loadMe);
-  el("copy").onclick = () => act(async () => {
+  el("openKyssnet").onclick = () => act(async () => {
+    if (!me?.subscriptionUrl) return;
     try { await navigator.clipboard.writeText(me.subscriptionUrl); }
     catch {
       el("link").focus();
       el("link").select();
-      if (!document.execCommand("copy")) { message("Ссылка выделена. Скопируйте её вручную."); return; }
+      try {
+        if (!document.execCommand("copy")) throw new Error();
+      } catch {
+        message("Ссылка выделена. Скопируйте её вручную.");
+        return;
+      }
     }
-    message("Ссылка скопирована.");
+    const notice = "Ссылка подписки скопирована! Откройте приложение Kyssnet и нажмите «Вставить из буфера».";
+    if (typeof tg.showAlert === "function") {
+      try { tg.showAlert(notice); return; } catch { /* Older clients may reject the popup. */ }
+    }
+    message(notice);
   });
   el("download").onclick = () => act(async () => {
     if (tg.isVersionAtLeast?.("8.0") && typeof tg.downloadFile === "function") {
@@ -224,10 +229,6 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   });
   el("android").onclick = () => tg.openLink(me.androidUrl);
-  el("openKyssnet").onclick = (event) => {
-    event.preventDefault();
-    if (me?.subscriptionUrl) tg.openLink(el("openKyssnet").href);
-  };
   el("contact").onclick = () => {
     if (me.contactUrl.startsWith("https://t.me/")) tg.openTelegramLink(me.contactUrl);
     else location.href = me.contactUrl;

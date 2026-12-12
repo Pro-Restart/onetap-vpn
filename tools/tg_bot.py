@@ -28,7 +28,7 @@ from access_db import AccessDB, DEFAULT_ACCESS_DB, username
 from admin_cli import AdminOperations, IncompleteRevoke, format_users
 from remote_nodes import NodeError
 from xui_bundle_server import PanelError
-from xui_bundle_server import NoRedirect, environment
+from xui_bundle_server import HERE, NoRedirect, environment
 
 
 ANDROID_RELEASE = "https://github.com/Pro-Restart/onetap-vpn/releases/latest"
@@ -129,7 +129,10 @@ def action(label, data):
 
 
 def miniapp_info(public_base):
-    return WebAppInfo(url=public_base.rstrip("/") + "/webapp/") if public_base else None
+    if not public_base:
+        return None
+    version = int(os.path.getmtime(HERE / "miniapp.html"))
+    return WebAppInfo(url=f"{public_base.rstrip('/')}/webapp/?v={version}")
 
 
 def menu(admin, has_access, contact=None, webapp=None):

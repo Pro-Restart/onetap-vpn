@@ -128,9 +128,12 @@ class BundleServerTest(unittest.TestCase):
                     with error.exception as response:
                         self.assertEqual(response.code, code)
 
-                for suffix in ("", "/"):
+                for suffix in ("", "/", "/?v=1734030000"):
                     with urlopen(api + "/webapp" + suffix) as page:
                         data = page.read()
+                        self.assertEqual(page.headers.get_all("Cache-Control"),
+                                         ["no-store, no-cache, must-revalidate, max-age=0"])
+                        self.assertEqual(page.headers["Pragma"], "no-cache")
                         self.assertIn(b"telegram-web-app.js", data)
                         self.assertNotIn(bot_token.encode(), data)
                         self.assertNotIn(b"__SCRIPT_NONCE__", data)
