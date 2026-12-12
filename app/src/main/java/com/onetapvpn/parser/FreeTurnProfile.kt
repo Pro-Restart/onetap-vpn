@@ -30,12 +30,13 @@ internal enum class FreeTurnImportError(val message: String) {
 }
 
 internal sealed interface FreeTurnImport {
-    class Valid(val profile: FreeTurnProfile, val link: String) : FreeTurnImport
+    class Valid(val profile: FreeTurnProfile, val link: String, val allowDirect: Boolean) : FreeTurnImport
     class RelayDraft(
         internal val fields: JsonObject,
         val needsCall: Boolean,
         val needsTunnel: Boolean,
-        val displayName: String?
+        val displayName: String?,
+        val allowDirect: Boolean
     ) : FreeTurnImport
     data class Invalid(val error: FreeTurnImportError) : FreeTurnImport
 }
@@ -54,7 +55,7 @@ internal object FreeTurnLinkParser {
     private const val MAX_DECODED = 192 * 1024
     private val supportedFields = setOf(
         "v", "provider", "peer", "wg", "vk", "transport", "mode", "bond", "obf", "key", "timing",
-        "n", "spc", "cid", "dns", "dnss", "mcap", "name"
+        "n", "spc", "cid", "dns", "dnss", "mcap", "name", "direct"
     )
     private val encodedPattern = Regex("[A-Za-z0-9_-]+")
     private val joinCode = Regex("[A-Za-z0-9_-]{1,512}")
@@ -84,17 +85,23 @@ internal object FreeTurnLinkParser {
         }
 
         return try {
-            if (modeOverride == null) profile(json, link)
+            val allowDirect = json.flag("direct") != false
+            val override = if (allowDirect) modeOverride else {
+                val provider = json.requiredText("provider")
+                if (FreeTurnMode.entries.none { it.provider == provider }) invalid(FreeTurnImportError.OPTION)
+                FreeTurnMode.RELAY.takeUnless { provider == it.provider && modeOverride == null }
+            }
+            if (override == null) profile(json, link, allowDirect)
             else {
                 val fields = buildJsonObject {
                     json.forEach { (key, value) ->
-                        if (key != "vk" || modeOverride == FreeTurnMode.RELAY) put(key, value)
+                        if (key != "vk" || override == FreeTurnMode.RELAY) put(key, value)
                     }
-                    put("provider", modeOverride.provider)
+                    put("provider", override.provider)
                 }
                 val bytes = fields.toString().toByteArray(Charsets.UTF_8)
                 if (bytes.size > MAX_DECODED) invalid(FreeTurnImportError.FORMAT)
-                profile(fields, SCHEME + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes))
+                profile(fields, SCHEME + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes), allowDirect)
             }
         } catch (e: InvalidOption) {
             FreeTurnImport.Invalid(e.error)
@@ -117,7 +124,7 @@ internal object FreeTurnLinkParser {
         return parse(SCHEME + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes))
     }
 
-    private fun profile(json: JsonObject, link: String): FreeTurnImport {
+    private fun profile(json: JsonObject, link: String, allowDirect: Boolean): FreeTurnImport {
         val version = json.number("v", 0..Int.MAX_VALUE) ?: invalid(FreeTurnImportError.MISSING)
         if (version != 1) invalid(FreeTurnImportError.VERSION)
         if (!supportedFields.containsAll(json.keys)) invalid(FreeTurnImportError.OPTION)
@@ -160,7 +167,10 @@ internal object FreeTurnLinkParser {
         }
         val displayName = json.text("name")?.takeIf { it.isNotBlank() }
         if (mode == FreeTurnMode.RELAY && (call == null || tunnel == null)) {
-            return FreeTurnImport.RelayDraft(json, needsCall = call == null, needsTunnel = tunnel == null, displayName = displayName)
+            return FreeTurnImport.RelayDraft(
+                json, needsCall = call == null, needsTunnel = tunnel == null, displayName = displayName,
+                allowDirect = allowDirect
+            )
         }
         checkNotNull(tunnel)
 
@@ -196,7 +206,9 @@ internal object FreeTurnLinkParser {
                 put("mtu", tunnel.mtu)
             }
         }
-        return FreeTurnImport.Valid(FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString(), displayName), link)
+        return FreeTurnImport.Valid(
+            FreeTurnProfile(mode, tunnel.config, tunnel.mtu, config.toString(), displayName), link, allowDirect
+        )
     }
 
     private fun callCode(url: String): String? {

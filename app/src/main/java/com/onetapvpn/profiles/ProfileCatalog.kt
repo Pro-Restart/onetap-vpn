@@ -15,8 +15,16 @@ internal data class CatalogProfile(
     fun connectionConfig() = FreeTurnLinkParser.parse(profile.rawLink, freeTurnMode)
 
     fun variants(): List<CatalogProfile> {
-        if (profile.engine != Engine.FREETURN || freeTurnMode != null) return listOf(this)
-        val originalMode = (connectionConfig() as? FreeTurnImport.Valid)?.profile?.mode ?: FreeTurnMode.RELAY
+        if (profile.engine != Engine.FREETURN) return listOf(this)
+        val parsed = FreeTurnLinkParser.parse(profile.rawLink)
+        val allowDirect = when (parsed) {
+            is FreeTurnImport.Valid -> parsed.allowDirect
+            is FreeTurnImport.RelayDraft -> parsed.allowDirect
+            is FreeTurnImport.Invalid -> true
+        }
+        if (!allowDirect) return listOf(copy(freeTurnMode = FreeTurnMode.RELAY))
+        if (freeTurnMode != null) return listOf(this)
+        val originalMode = (parsed as? FreeTurnImport.Valid)?.profile?.mode ?: FreeTurnMode.RELAY
         return FreeTurnMode.entries.reversed().map { mode ->
             val variantId = if (mode == originalMode) id
                 else UUID.nameUUIDFromBytes("$id:${mode.name}".toByteArray(Charsets.UTF_8))

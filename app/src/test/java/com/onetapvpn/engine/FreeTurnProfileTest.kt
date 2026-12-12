@@ -7,6 +7,13 @@ import com.onetapvpn.parser.FreeTurnImportError
 import com.onetapvpn.parser.FreeTurnLinkParser
 import com.onetapvpn.parser.FreeTurnMode
 import com.onetapvpn.parser.LinkParser
+import com.onetapvpn.profiles.CatalogProfile
+import com.onetapvpn.profiles.CatalogResult
+import com.onetapvpn.profiles.ProfileCatalog
+import com.onetapvpn.profiles.ProfileCatalogCodec
+import com.onetapvpn.ui.BYPASS_LABEL
+import com.onetapvpn.ui.catalogDisplayName
+import com.onetapvpn.ui.freeTurnModeLabel
 import java.util.Base64
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -87,6 +94,41 @@ class FreeTurnProfileTest {
         assertEquals(FreeTurnMode.DIRECT, parse(direct.link).mode)
         assertEquals(FreeTurnMode.RELAY, parse(link).mode)
         assertTrue(FreeTurnLinkParser.parse(link(), FreeTurnMode.RELAY) is FreeTurnImport.RelayDraft)
+    }
+
+    @Test fun directFalseForcesRelayAndPreservesLocationAndSelection() {
+        val source = link("direct" to false, "name" to "🇫🇮 Финляндия", "vk" to "test_code")
+        val forced = FreeTurnLinkParser.parse(source, FreeTurnMode.DIRECT) as FreeTurnImport.Valid
+        assertFalse(forced.allowDirect)
+        assertEquals(FreeTurnMode.RELAY, forced.profile.mode)
+        assertEquals(FreeTurnMode.RELAY, parse(forced.link).mode)
+        val sdkConfig = Json.parseToJsonElement(forced.profile.coreConfig).jsonObject
+        assertEquals(JsonPrimitive("vk"), sdkConfig["provider"])
+        assertFalse("direct" in sdkConfig)
+
+        val catalog = ProfileCatalog.imported(listOf(requireNotNull(LinkParser.detect(source))))
+        val entry = catalog.entries.single()
+        assertEquals(entry.id, catalog.selected?.id)
+        assertEquals(FreeTurnMode.RELAY, entry.freeTurnMode)
+        assertEquals("🇫🇮 Финляндия", catalogDisplayName(entry, catalog.entries))
+        assertEquals(BYPASS_LABEL, freeTurnModeLabel(entry))
+
+        val stale = CatalogProfile(entry.id, entry.profile, FreeTurnMode.DIRECT)
+        val saved = ProfileCatalog(listOf(stale), stale.id)
+        assertEquals(CatalogResult.Success(catalog), ProfileCatalogCodec.decode(ProfileCatalogCodec.encode(saved)))
+    }
+
+    @Test fun directFalseWithoutACallRemainsRelayOnlyAfterCompletingTheDraft() {
+        val draft = FreeTurnLinkParser.parse(link("direct" to false)) as FreeTurnImport.RelayDraft
+        assertFalse(draft.allowDirect)
+        assertTrue(draft.needsCall)
+        val completed = FreeTurnLinkParser.complete(draft, "https://example.com/call/join/test_code", "") as FreeTurnImport.Valid
+        assertFalse(completed.allowDirect)
+        assertEquals(FreeTurnMode.RELAY, completed.profile.mode)
+        assertError(FreeTurnImportError.VALUE, link("direct" to "false"))
+        val directAllowed = FreeTurnLinkParser.parse(link("direct" to true)) as FreeTurnImport.Valid
+        assertTrue(directAllowed.allowDirect)
+        assertEquals(FreeTurnMode.DIRECT, directAllowed.profile.mode)
     }
 
     @Test fun onlyRelayRequiresVkSession() {
@@ -306,7 +348,12 @@ class FreeTurnProfileTest {
         val values = fields.toMap()
         val json = buildJsonObject {
             for ((key, value) in mapOf("v" to 1, "peer" to "192.0.2.10:51820", "provider" to "direct", "wg" to tunnel) + values) {
-                if (value is Int) put(key, value) else if (value != null) put(key, value.toString())
+                when (value) {
+                    is Int -> put(key, value)
+                    is Boolean -> put(key, value)
+                    null -> Unit
+                    else -> put(key, value.toString())
+                }
             }
         }
         return encoded(json.toString().toByteArray())

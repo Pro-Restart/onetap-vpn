@@ -1,5 +1,6 @@
 """Provision client profiles on configured FreeTurn and TrustTunnel nodes."""
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -17,6 +18,8 @@ from trusttunnel_credentials import valid_client_name
 MAX_RPC_BYTES = 2 * 1024 * 1024
 FREETURN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 FREETURN_ALIAS = re.compile(r"xui-[0-9a-f]{28}")
+FREETURN_PAYLOAD = re.compile(r"[A-Za-z0-9_-]+={0,2}")
+MAX_FREETURN_PAYLOAD = 256 * 1024
 HOSTNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 
 
@@ -70,6 +73,32 @@ def parse_freeturn_reply(output):
     if len(links) != 1:
         raise NodeError("Missing or ambiguous FreeTurn link")
     return "ok", links.pop()
+
+
+def describe_freeturn_link(link, display_name, allow_direct):
+    if display_name is None and allow_direct:
+        return link
+    encoded, separator, fragment = link.removeprefix("freeturn://").partition("#")
+    if len(encoded) > MAX_FREETURN_PAYLOAD or not FREETURN_PAYLOAD.fullmatch(encoded):
+        raise NodeError("Invalid FreeTurn profile")
+    try:
+        decoded = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        profile = json.loads(decoded.decode("utf-8"))
+        if not isinstance(profile, dict):
+            raise ValueError()
+        if display_name is not None:
+            profile["name"] = display_name
+        if not allow_direct:
+            profile["direct"] = False
+        payload = json.dumps(profile, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        if len(encoded) > MAX_FREETURN_PAYLOAD:
+            raise ValueError()
+    except (ValueError, RecursionError):
+        raise NodeError("Invalid FreeTurn profile") from None
+    # The Android importer prioritizes an explicit fragment over the payload name.
+    suffix = separator + fragment if display_name is None else ""
+    return "freeturn://" + encoded + suffix
 
 
 @dataclass(frozen=True, repr=False)
@@ -134,7 +163,8 @@ class RemoteNode:
                 if status != "ok":
                     raise NodeError("FreeTurn client provisioning failed")
                 if client == selected:
-                    link = uri
+                    link = describe_freeturn_link(uri, self.options.get("displayName"),
+                                                 self.options.get("allowDirect", True))
             except NodeUnavailable:
                 # The remaining accounts cannot be reached over this connection.
                 failures += len(ordered) - index
@@ -253,7 +283,14 @@ def load_remote_nodes(filename):
         if binary.startswith("-"):
             raise ValueError("Invalid remote binary")
         options = {"binaryPath": binary}
-        if kind == "trusttunnel":
+        if kind == "freeturn":
+            allow_direct = entry.get("allowDirect", True)
+            if type(allow_direct) is not bool:
+                raise ValueError("Invalid FreeTurn allowDirect flag")
+            options["allowDirect"] = allow_direct
+            if "displayName" in entry:
+                options["displayName"] = setting(entry, "displayName").strip()
+        else:
             credentials = PurePosixPath(setting(entry, "credentialsPath", "/opt/trusttunnel/credentials.toml"))
             if not credentials.is_absolute():
                 raise ValueError("TrustTunnel credentials path must be absolute")

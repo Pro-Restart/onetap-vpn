@@ -18,7 +18,9 @@ from urllib.request import Request, urlopen
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from build_bundle import APP_KEY, ITERATIONS
-from remote_nodes import NodeError, NodeSync, RemoteNode, freeturn_name, load_remote_nodes, parse_freeturn_reply
+from remote_nodes import (
+    NodeError, NodeSync, RemoteNode, describe_freeturn_link, freeturn_name, load_remote_nodes, parse_freeturn_reply,
+)
 from trusttunnel_credentials import update_credentials, valid_client_name
 from xui_bundle_server import Config, XuiPanel, active_accounts, client_list, handler_for, personal_links
 
@@ -222,6 +224,29 @@ class BundleServerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 freeturn_name(invalid)
 
+    def test_freeturn_location_and_direct_flag_in_exported_payload(self):
+        source = {"v": 1, "provider": "vk", "name": "old name", "peer": "node.example.test:443"}
+        original = "freeturn://" + base64.urlsafe_b64encode(json.dumps(source).encode()).decode().rstrip("=")
+
+        def decode(uri):
+            payload = uri.removeprefix("freeturn://")
+            self.assertNotIn("=", payload)
+            return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+        france = describe_freeturn_link(original, "🇫🇷 Франция", True)
+        self.assertEqual(decode(france), {**source, "name": "🇫🇷 Франция"})
+        finland = describe_freeturn_link(original + "#outdated", "🇫🇮 Финляндия", False)
+        self.assertEqual(decode(finland), {**source, "name": "🇫🇮 Финляндия", "direct": False})
+        self.assertEqual(describe_freeturn_link(original, None, True), original)
+
+    def test_3x_ui_inbounds_export_in_ascending_id_order(self):
+        newest = {**VLESS, "id": 13, "remark": "Second"}
+        first = {**HYSTERIA, "id": 12, "remark": "First"}
+        links = personal_links([newest, first], EMAIL, "vpn.example.com")
+        self.assertEqual([urlsplit(uri).fragment for uri in links], ["First", "Second"])
+        listed, = client_list([newest, first])
+        self.assertEqual([entry["remark"] for entry in listed["inbounds"]], ["First", "Second"])
+
     def test_trusttunnel_toml_append_preserves_existing_credentials(self):
         original = '# preserved\n[[client]]\nusername = "bob"\npassword = "original"\n'
         password = 'synthetic "quote" \\ slash\nПароль🔒\x7f'
@@ -254,7 +279,8 @@ class BundleServerTest(unittest.TestCase):
                 return inbounds
 
         class Node:
-            def __init__(self, link):
+            def __init__(self, kind, link):
+                self.kind = kind
                 self.link = link
 
             def synchronize(self, users, selected):
@@ -274,12 +300,13 @@ class BundleServerTest(unittest.TestCase):
         self_test = self
         config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"test-admin-token")
         with patch("xui_bundle_server.personal_links", local), patch("xui_bundle_server.read_extra_links", extra):
-            with running(handler_for(config, Panel(), [Node("freeturn://personal"), Node("tt://personal")])) as api:
+            nodes = [Node("trusttunnel", "tt://personal"), Node("freeturn", "freeturn://personal")]
+            with running(handler_for(config, Panel(), nodes)) as api:
                 request = Request(f"{api}/api/build", data=json.dumps({"clientEmail": EMAIL}).encode(),
                                   headers={"Authorization": "Bearer test-admin-token", "Content-Type": "application/json"})
                 with urlopen(request) as response:
                     self.assertEqual(cleartext(response.read()).splitlines(),
-                                     ["vless://synthetic", "freeturn://personal", "tt://personal", "tt://shared"])
+                                     ["freeturn://personal", "tt://personal", "vless://synthetic", "tt://shared"])
 
     def test_node_configuration_and_safe_ssh_arguments(self):
         nodes = [

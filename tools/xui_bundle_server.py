@@ -213,8 +213,9 @@ def first(value):
 
 
 def enabled_clients(inbounds):
-    for inbound in inbounds:
-        if not isinstance(inbound, dict) or inbound.get("enable") is not True:
+    rows = (inbound for inbound in inbounds if isinstance(inbound, dict))
+    for inbound in sorted(rows, key=lambda row: row["id"] if type(row.get("id")) is int else float("inf")):
+        if inbound.get("enable") is not True:
             continue
         protocol = inbound.get("protocol")
         if not isinstance(protocol, str) or not protocol:
@@ -459,14 +460,15 @@ def collect_bundle_links(config, inbounds, email, nodes):
     with ThreadPoolExecutor(max_workers=min(8, len(nodes) + 2)) as executor:
         local = executor.submit(personal_links, inbounds, email, config.host)
         extra = executor.submit(read_extra_links, config.extra_links)
-        remote = [executor.submit(synchronize_node, node, accounts, email) for node in nodes]
-        links = local.result()
+        ordered_nodes = sorted(nodes, key=lambda node: node.kind != "freeturn")
+        remote = [executor.submit(synchronize_node, node, accounts, email) for node in ordered_nodes]
+        links = []
         for request in remote:
             result = request.result()
             if result.link is None:
                 raise NodeError("Incomplete personal bundle")
             links.append(result.link)
-        return links, extra.result()
+        return links + local.result(), extra.result()
 
 
 def attachment(email):
