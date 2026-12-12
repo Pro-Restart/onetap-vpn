@@ -3,6 +3,7 @@ package com.onetapvpn.update
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.FileProvider
 import com.onetapvpn.BuildConfig
@@ -79,9 +80,29 @@ internal class AppUpdateInstaller(private val context: Context) {
 
     private fun validatePackage(file: File) {
         @Suppress("DEPRECATION")
-        val info = context.packageManager.getPackageArchiveInfo(file.path, 0) ?: throw IOException("Invalid APK")
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val manager = context.packageManager
+        @Suppress("DEPRECATION")
+        val info = manager.getPackageArchiveInfo(file.path, flags) ?: throw IOException("Invalid APK")
         if (info.packageName != context.packageName || versionCode(info) <= BuildConfig.VERSION_CODE)
             throw IOException("APK does not update this app")
+        @Suppress("DEPRECATION")
+        val installed = manager.getPackageInfo(context.packageName, flags)
+        if (!matchesSigningIdentity(installed, info)) throw IOException("APK signing certificate mismatch")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun matchesSigningIdentity(installed: PackageInfo, candidate: PackageInfo): Boolean {
+        if (Build.VERSION.SDK_INT < 28) {
+            val expected = installed.signatures.orEmpty().toSet()
+            return expected.isNotEmpty() && expected == candidate.signatures.orEmpty().toSet()
+        }
+        val expected = installed.signingInfo?.apkContentsSigners.orEmpty().toSet()
+        val signing = candidate.signingInfo ?: return false
+        if (expected.isEmpty()) return false
+        if (expected == signing.apkContentsSigners.orEmpty().toSet()) return true
+        return expected.size == 1 && !signing.hasMultipleSigners() &&
+            expected.single() in signing.signingCertificateHistory.orEmpty()
     }
 
     @Suppress("DEPRECATION")

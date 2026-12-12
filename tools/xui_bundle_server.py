@@ -53,6 +53,24 @@ class PanelError(Exception):
     pass
 
 
+def environment(path=HERE / ".env"):
+    values = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key.strip()):
+                raise ValueError("Invalid .env entry")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key.strip()] = value
+    values.update(os.environ)
+    return values
+
+
 @dataclass(frozen=True, repr=False)
 class Config:
     base_url: str
@@ -66,20 +84,7 @@ class Config:
 
     @classmethod
     def from_env(cls, path=HERE / ".env"):
-        values = {}
-        if path.is_file():
-            for line in path.read_text(encoding="utf-8-sig").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                key, sep, value = line.partition("=")
-                if not sep or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key.strip()):
-                    raise ValueError("Invalid .env entry")
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                    value = value[1:-1]
-                values[key.strip()] = value
-        values.update(os.environ)
+        values = environment(path)
 
         def required(name):
             value = values.get(name)
@@ -227,13 +232,13 @@ def inbound_order(inbound):
         except (ValueError, TypeError, OverflowError):
             return 0
 
-    return -number(inbound.get("sortOrder") or inbound.get("sort")), number(inbound.get("id"))
+    return number(inbound.get("subSortIndex") or inbound.get("sortOrder") or inbound.get("sort")), number(inbound.get("id"))
 
 
-def enabled_clients(inbounds):
+def enabled_clients(inbounds, *, include_excluded=False):
     rows = (inbound for inbound in inbounds if isinstance(inbound, dict))
     for inbound in sorted(rows, key=inbound_order):
-        if inbound.get("enable") is not True:
+        if inbound.get("enable") is not True or (not include_excluded and inbound.get("excludeFromSub") is True):
             continue
         protocol = inbound.get("protocol")
         if not isinstance(protocol, str) or not protocol:
@@ -272,6 +277,21 @@ def client_list(inbounds):
         if item not in profiles:
             profiles.append(item)
     return [{"email": email, "inbounds": users[email]} for email in sorted(users, key=str.casefold)]
+
+
+def telegram_clients(inbounds, exported):
+    ids = {client["email"]: set() for client in exported}
+    for _, _, client in enabled_clients(inbounds, include_excluded=True):
+        tg_id = client.get("tgId")
+        if client["email"] in ids and re.fullmatch(r"[0-9]{1,16}", str(tg_id)):
+            number = int(tg_id)
+            if 0 < number < 2**52:
+                ids[client["email"]].add(number)
+    return [
+        {"email": client["email"], "subscriptionToken": client["subscriptionToken"],
+         "telegramIds": sorted(ids[client["email"]])}
+        for client in exported
+    ]
 
 
 def transport_fields(stream, network):
@@ -691,13 +711,15 @@ def handler_for(config, panel, nodes=(), *, subscriptions=None):
             subscription = re.fullmatch(r"/sub/([0-9a-f]{64})\.otvpn", self.path)
             if self.path in {"/", "/bundle-builder.html"}:
                 self.respond(HTTPStatus.OK, page, "text/html; charset=utf-8")
-            elif self.path == "/api/clients":
+            elif self.path in {"/api/clients", "/api/bot/clients"}:
                 if self.authorized():
                     try:
-                        _, clients = subscriptions.refresh_clients()
+                        inbounds, clients = subscriptions.refresh_clients()
                     except PanelError:
                         self.panel_failure()
                     else:
+                        if self.path == "/api/bot/clients":
+                            clients = telegram_clients(inbounds, clients)
                         self.json_response(HTTPStatus.OK, {"clients": clients})
             elif subscription:
                 self.send_bundle(lambda: subscriptions.get(subscription[1]), "config")

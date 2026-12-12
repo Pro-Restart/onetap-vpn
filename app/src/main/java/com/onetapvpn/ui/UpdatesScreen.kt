@@ -14,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -24,6 +25,7 @@ import com.onetapvpn.update.AppRelease
 import com.onetapvpn.update.AppUpdateInstaller
 import com.onetapvpn.update.AppUpdates
 import com.onetapvpn.update.ReleaseCheck
+import com.onetapvpn.update.UpdateSource
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -37,8 +39,10 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun UpdatesScreen(
     updates: AppUpdates,
+    source: UpdateSource,
     release: AppRelease?,
     result: ReleaseCheck?,
+    onSourceChanged: (UpdateSource) -> Unit,
     onChecked: (ReleaseCheck) -> Unit,
     onClose: () -> Unit
 ) {
@@ -53,6 +57,15 @@ internal fun UpdatesScreen(
     var message by rememberSaveable { mutableStateOf<String?>(null) }
     val asset = release?.apkFor(Build.SUPPORTED_ABIS.asIterable())
     val newer = release?.isNewerThan(BuildConfig.VERSION_NAME) == true
+    val sourceEnabled = !checking && !downloading
+
+    fun changeSource(selected: UpdateSource) {
+        if (selected != source) {
+            readyAsset = null
+            message = null
+            onSourceChanged(selected)
+        }
+    }
 
     fun openInstaller() {
         message = when {
@@ -90,6 +103,7 @@ internal fun UpdatesScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Установлено · ${BuildConfig.VERSION_NAME}")
+            UpdateSourceCard(source, sourceEnabled, ::changeSource)
             Text(release?.let { "Последний выпуск · ${it.tag}" } ?: "Последний выпуск", style = MaterialTheme.typography.titleLarge)
             release?.publishedAt?.let(::releaseDate)?.let { Text("Дата выпуска · $it") }
             val status = when {
@@ -117,7 +131,7 @@ internal fun UpdatesScreen(
             if (newer && asset != null) {
                 Button(enabled = !downloading && !checking, onClick = {
                     message = null
-                    if (readyAsset == asset.name && installer.isReady()) {
+                    if (readyAsset == asset.url.toASCIIString() && installer.isReady()) {
                         requestInstall()
                     } else {
                         progress = ApkProgress(0, asset.size)
@@ -125,7 +139,7 @@ internal fun UpdatesScreen(
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { installer.download(asset) { progress = it } }
-                                readyAsset = asset.name
+                                readyAsset = asset.url.toASCIIString()
                                 lifecycle.withResumed { requestInstall() }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
@@ -149,6 +163,44 @@ internal fun UpdatesScreen(
                 HorizontalDivider()
                 Text("Список изменений", style = MaterialTheme.typography.titleMedium)
                 Text(release.notes.ifBlank { "Описание выпуска отсутствует." })
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateSourceCard(source: UpdateSource, enabled: Boolean, onChange: (UpdateSource) -> Unit) {
+    var input by rememberSaveable(source.repository) { mutableStateOf(if (source.isPrimary) "" else source.repository) }
+    val parsed = UpdateSource.parse(input, source.includePrereleases)
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Источник обновлений", style = MaterialTheme.typography.titleMedium)
+            Text(source.repository + if (source.isPrimary) " (основной)" else "")
+            OutlinedTextField(
+                value = input,
+                onValueChange = { input = it },
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Свой форк · owner/repo") },
+                isError = input.isNotBlank() && parsed == null,
+                supportingText = if (input.isNotBlank() && parsed == null) {
+                    { Text("Введите репозиторий в формате owner/repo") }
+                } else null,
+                singleLine = true
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = enabled && !source.isPrimary, onClick = {
+                    UpdateSource.parse(UpdateSource.PRIMARY, source.includePrereleases)?.let(onChange)
+                }) { Text("Основной") }
+                TextButton(enabled = enabled && parsed != null && parsed != source, onClick = {
+                    parsed?.let(onChange)
+                }) { Text("Сохранить форк") }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Включать пререлизы", Modifier.weight(1f))
+                Switch(checked = source.includePrereleases, enabled = enabled, onCheckedChange = {
+                    UpdateSource.parse(source.repository, it)?.let(onChange)
+                })
             }
         }
     }

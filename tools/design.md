@@ -15,3 +15,11 @@ PBKDF2-HMAC-SHA256 использует 600 000 итераций и 32-байт
 Android использует API JCA и GZIP без новых зависимостей. Браузер использует Web Crypto и Compression Streams, всё в одном HTML-файле.
 
 CLI зависит от PyPI `cryptography==51.0.1` для AES-GCM. Лицензия Apache-2.0 или BSD-3-Clause. Пакет устанавливается только на ПК, использует ABI колеса для ОС и Python и не поставляется в APK. [Метаданные пакета и список колёс](https://pypi.org/project/cryptography/51.0.1/) · [Контракт AESGCM](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM).
+
+## Зависимость Telegram-бота
+
+Бот использует публичный PyPI-пакет `aiogram==3.34.0` для получения команд и нажатий через Telegram Bot API, показа inline-кнопок и отправки файлов из памяти. Лицензия MIT, Python 3.11–3.15. Сам пакет публикуется как универсальный wheel `py3-none-any`. Зависимость используется только на сервере. [Метаданные и артефакты PyPI](https://pypi.org/project/aiogram/3.34.0/).
+
+В wheel версии 3.34.0 запуск polling определён в `aiogram/dispatcher/dispatcher.py:631`, а отправка файла из памяти — в `aiogram/types/input_file.py:41`. [Dispatcher](https://docs.aiogram.dev/en/v3.34.0/dispatcher/dispatcher.html), [BufferedInputFile](https://docs.aiogram.dev/en/v3.34.0/api/types/input_file.html).
+
+Бот запрашивает метаданные клиентов через авторизованный API генератора. Назначение из панели имеет приоритет над SQLite. Для записи в SQLite действуют уникальные ограничения на Telegram ID и клиента, а кнопка привязки включает подпись и срок действия. Токены и бандлы выдаются только в личном чате.

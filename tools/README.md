@@ -35,7 +35,7 @@ chmod 600 .env
 
 Активные имена из панели должны состоять из латинских букв, цифр и символов `. _ @ -`. Синхронизация стартует при запуске генератора и повторяется каждые 60 секунд без перекрывающихся фоновых циклов. При сборке генератор сверяет активных клиентов на всех узлах параллельно и ждёт персональные ссылки выбранного пользователя. Если узел не отдал ссылку, API отвечает ошибкой. Отключение пользователя в панели не удаляет ранее созданные аккаунты с узлов.
 
-Для узла FreeTurn можно задать `displayName` как имя локации и `allowDirect: false`, если доступен только «Обход белых». Для таких профилей нужен OneTap VPN 1.0.2 или новее. В бандле сначала идут FreeTurn, затем TrustTunnel, профили из 3x-ui по возрастанию ID инбаунда и общие ссылки из `EXTRA_LINKS_FILE`.
+Для узла FreeTurn можно задать `displayName` как имя локации и `allowDirect: false`, если доступен только «Обход белых». Для таких профилей нужен OneTap VPN 1.0.2 или новее. В бандле сначала идут FreeTurn, затем TrustTunnel, профили из 3x-ui по возрастанию `subSortIndex` (или `sortOrder` / `sort`), затем по ID при равном приоритете, и общие ссылки из `EXTRA_LINKS_FILE`. Инбаунды с `excludeFromSub: true` исключаются. [Порядок подписок в 3x-ui](https://github.com/MHSanaei/3x-ui/blob/main/internal/sub/service.go).
 
 ## systemd
 
@@ -66,6 +66,47 @@ WantedBy=multi-user.target
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now onetap-bundle
+```
+
+## Telegram-бот
+
+Добавьте в `.env` токен бота `TG_BOT_TOKEN`, список числовых ID администраторов через запятую в `TG_ADMIN_IDS` и публичный HTTPS-адрес генератора в `PUBLIC_SUB_BASE_URL` вместе с префиксом Caddy. Бот обращается к генератору по `BUILDER_API_URL` и использует тот же `ADMIN_TOKEN`. Выдача происходит только в личном чате. Администраторам нужно один раз отправить боту `/start`, чтобы он мог присылать запросы на привязку.
+
+Бот сверяет `tgId` по активным данным панели. Администратор может привязать свободного клиента кнопкой в запросе. Такая привязка хранится в локальной SQLite, а назначения из панели имеют приоритет. Сохраните базу из каталога состояния при переносе службы. Саму ссылку и файл следует передавать только владельцу профилей.
+
+Версия библиотеки и её контракт указаны в [описании зависимости](design.md).
+
+Пример `/etc/systemd/system/onetap-bundle-bot.service` использует того же системного пользователя, что и генератор.
+
+```ini
+[Unit]
+Description=OneTap VPN Telegram delivery
+After=network-online.target onetap-bundle.service
+Wants=network-online.target onetap-bundle.service
+
+[Service]
+Type=simple
+User=onetap-bundle
+Group=onetap-bundle
+WorkingDirectory=/opt/onetapvpn/tools
+StateDirectory=onetap-bundle-bot
+StateDirectoryMode=0700
+Environment=TG_BINDINGS_DB=/var/lib/onetap-bundle-bot/bindings.sqlite3
+UMask=0077
+ExecStart=/opt/onetapvpn/tools/.venv/bin/python tg_bot.py
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now onetap-bundle-bot
 ```
 
 ## Caddy

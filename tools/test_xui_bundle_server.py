@@ -342,19 +342,44 @@ class BundleServerTest(unittest.TestCase):
         self.assertEqual(decode(finland), {**source, "name": "🇫🇮 Финляндия", "direct": False})
         self.assertEqual(describe_freeturn_link(original, None, True), original)
 
-    def test_3x_ui_inbounds_export_by_descending_sort_order_then_ascending_id(self):
+    def test_3x_ui_inbounds_export_by_sub_sort_index_then_id_and_skip_excluded(self):
         rows = [
             {**VLESS, "id": 2, "sortOrder": 0, "sort": "1", "remark": "Fourth"},
             {**HYSTERIA, "id": 13, "sortOrder": 2, "remark": "Third"},
-            {**VLESS, "id": 20, "sortOrder": "5", "sort": 1, "remark": "First"},
+            {**VLESS, "id": 20, "subSortIndex": "5", "sortOrder": 1, "sort": 1, "remark": "First"},
             {**HYSTERIA, "id": "12", "sort": 2, "remark": "Second"},
             {**VLESS, "id": 1, "remark": "Fifth"},
+            {**VLESS, "id": 4, "subSortIndex": -10, "excludeFromSub": True, "remark": "Excluded"},
         ]
-        expected = ["First", "Second", "Third", "Fourth", "Fifth"]
+        expected = ["Fifth", "Fourth", "Second", "Third", "First"]
         links = personal_links(rows, EMAIL, "vpn.example.com")
         self.assertEqual([urlsplit(uri).fragment for uri in links], expected)
         listed, = client_list(rows)
         self.assertEqual([entry["remark"] for entry in listed["inbounds"]], expected)
+
+    def test_bot_client_metadata_requires_auth_and_only_exposes_telegram_ids_to_bot_route(self):
+        tagged = inbound("vless", 443, "Example", [
+            {"enable": True, "email": EMAIL, "id": UUID, "tgId": "1234567890"},
+            {"enable": False, "email": EMAIL, "id": UUID, "tgId": "9999"},
+            {"enable": True, "email": "bob", "id": UUID, "tgId": "0"},
+        ], {})
+        excluded = {**inbound("vless", 443, "Excluded", [
+            {"enable": True, "email": "excluded", "id": UUID, "tgId": 4321},
+        ], {}), "excludeFromSub": True}
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"test-admin-token")
+        auth = {"Authorization": "Bearer test-admin-token"}
+        with running(handler_for(config, SimpleNamespace(inbounds=lambda: [tagged, excluded]))) as api:
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(f"{api}/api/bot/clients")
+            with denied.exception as response:
+                self.assertEqual(response.code, 401)
+            with urlopen(Request(f"{api}/api/clients", headers=auth)) as response:
+                self.assertNotIn("telegramIds", json.load(response)["clients"][0])
+            with urlopen(Request(f"{api}/api/bot/clients", headers=auth)) as response:
+                self.assertEqual(json.load(response)["clients"], [
+                    {"email": EMAIL, "telegramIds": [1234567890], "subscriptionToken": subscription_token(config.token, EMAIL)},
+                    {"email": "bob", "telegramIds": [], "subscriptionToken": subscription_token(config.token, "bob")},
+                ])
 
     def test_trusttunnel_toml_append_preserves_existing_credentials(self):
         original = '# preserved\n[[client]]\nusername = "bob"\npassword = "original"\n'

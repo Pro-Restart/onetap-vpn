@@ -177,8 +177,9 @@ class MainActivity : ComponentActivity() {
             val traffic = trafficSample?.takeIf { it.attemptId == current.attemptId && current.phase == SessionPhase.CONNECTED }?.display
             var latestRelease by remember { mutableStateOf(updates.latest()) }
             var updateResult by remember { mutableStateOf<ReleaseCheck?>(null) }
+            var updateSource by remember { mutableStateOf(updates.source()) }
             var showUpdates by rememberSaveable { mutableStateOf(false) }
-            LaunchedEffect(updates) {
+            LaunchedEffect(updates, updateSource) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (true) {
                         updateResult = withContext(Dispatchers.IO) { updates.refresh() }
@@ -194,10 +195,22 @@ class MainActivity : ComponentActivity() {
                         return@Surface
                     }
                     if (showUpdates) {
-                        UpdatesScreen(updates, latestRelease, updateResult, onChecked = {
-                            latestRelease = updates.latest()
-                            updateResult = it
-                        }, onClose = { showUpdates = false })
+                        UpdatesScreen(
+                            updates, updateSource, latestRelease, updateResult,
+                            onSourceChanged = { selected ->
+                                if (selected != updateSource) {
+                                    updates.selectSource(selected)
+                                    latestRelease = null
+                                    updateResult = null
+                                    updateSource = selected
+                                }
+                            },
+                            onChecked = {
+                                latestRelease = updates.latest()
+                                updateResult = it
+                            },
+                            onClose = { showUpdates = false }
+                        )
                         return@Surface
                     }
                     MainScreen(
