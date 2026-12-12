@@ -1,0 +1,31 @@
+[
+  {
+    "enabled": false,
+    "type": "freeturn",
+    "name": "FreeTurn example",
+    "host": "turn.example.com",
+    "port": 22,
+    "user": "root",
+    "identityFile": "/etc/onetap-bundle/id_ed25519",
+    "knownHostsFile": "/etc/onetap-bundle/known_hosts",
+    "binaryPath": "freeturn",
+    "timeoutSec": 20
+  },
+  {
+    "enabled": false,
+    "type": "trusttunnel",
+    "name": "TrustTunnel example",
+    "host": "trust.example.com",
+    "port": 22,
+    "user": "root",
+    "identityFile": "/etc/onetap-bundle/id_ed25519",
+    "knownHostsFile": "/etc/onetap-bundle/known_hosts",
+    "binaryPath": "/opt/trusttunnel/trusttunnel_endpoint",
+    "publicAddress": "trust.example.com:443",
+    "credentialsPath": "/opt/trusttunnel/credentials.toml",
+    "settingsPath": "/opt/trusttunnel/vpn.toml",
+    "hostsPath": "/opt/trusttunnel/hosts.toml",
+    "reloadCommand": ["systemctl", "restart", "trusttunnel.service"],
+    "timeoutSec": 30
+  }
+]

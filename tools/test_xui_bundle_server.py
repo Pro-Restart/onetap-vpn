@@ -3,11 +3,14 @@ import gzip
 import hashlib
 import json
 import threading
+import tomllib
 import unittest
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
@@ -15,7 +18,9 @@ from urllib.request import Request, urlopen
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from build_bundle import APP_KEY, ITERATIONS
-from xui_bundle_server import Config, XuiPanel, client_list, handler_for, personal_links
+from remote_nodes import NodeError, NodeSync, RemoteNode, freeturn_name, load_remote_nodes, parse_freeturn_reply
+from trusttunnel_credentials import update_credentials, valid_client_name
+from xui_bundle_server import Config, XuiPanel, active_accounts, client_list, handler_for, personal_links
 
 
 EMAIL = "alice@example.test"
@@ -179,6 +184,127 @@ class BundleServerTest(unittest.TestCase):
             self.assertEqual(panel.inbounds(), [VLESS])
         self.assertEqual(seen, ["/secret/csrf-token", "/secret/login", "/secret/panel/api/inbounds/list",
                                 "/secret/panel/api/inbounds/list"])
+
+    def test_parse_freeturn_rpc_and_provision_only_after_not_found(self):
+        found = b'{"proto":3,"result":"ok","data":{"nested":[{"uri":"freeturn://synthetic"}]}}'
+        created = b'{"proto":3,"result":"ok","data":{"link":"freeturn://created"}}'
+        missing = b'{"result":"err","code":"not_found"}'
+        self.assertEqual(parse_freeturn_reply(found), ("ok", "freeturn://synthetic"))
+        self.assertEqual(parse_freeturn_reply(missing), ("not_found", None))
+        with self.assertRaises(NodeError):
+            parse_freeturn_reply(b'{"proto":2,"result":"ok","data":{"link":"freeturn://old"}}')
+        with self.assertRaises(NodeError):
+            parse_freeturn_reply(b'{"proto":3,"result":"ok","logs":["freeturn://ignored"]}')
+        node = RemoteNode(name="example", host="example.test", port=22, user="root", identity=Path("synthetic-key"),
+                          known_hosts=None, timeout=20, kind="freeturn", options={"binaryPath": "freeturn"})
+        with patch.object(node, "ssh", side_effect=[
+            SimpleNamespace(returncode=1, stdout=missing),
+            SimpleNamespace(returncode=0, stdout=created),
+            SimpleNamespace(returncode=0, stdout=found),
+        ]) as ssh:
+            result = node.synchronize({EMAIL: "synthetic-password", "bob": None}, EMAIL)
+        alias = freeturn_name(EMAIL)
+        self.assertEqual(result.link, "freeturn://created")
+        self.assertEqual(result.failures, 0)
+        self.assertEqual([call.args[0] for call in ssh.call_args_list], [
+            ["freeturn", "client-conf", f"--name={alias}"],
+            ["freeturn", "client-add", f"--name={alias}"],
+            ["freeturn", "client-conf", "--name=bob"],
+        ])
+
+    def test_client_names_and_freeturn_aliases(self):
+        self.assertTrue(valid_client_name("Alice-test_1@example.test"))
+        self.assertEqual(freeturn_name("Alice-test_1"), "Alice-test_1")
+        self.assertRegex(freeturn_name(EMAIL), r"^xui-[0-9a-f]{28}$")
+        self.assertNotEqual(freeturn_name(EMAIL), freeturn_name("alice@example.com"))
+        for invalid in ("", "user;other", "x\ny", "a b", "../alice", "ф", "alice${TOKEN}"):
+            self.assertFalse(valid_client_name(invalid))
+            with self.assertRaises(ValueError):
+                freeturn_name(invalid)
+
+    def test_trusttunnel_toml_append_preserves_existing_credentials(self):
+        original = '# preserved\n[[client]]\nusername = "bob"\npassword = "original"\n'
+        password = 'synthetic "quote" \\ slash\nПароль🔒\x7f'
+        updated, users, skipped = update_credentials(original, {
+            "bob": "replacement", EMAIL: password, "no-password": None,
+        })
+        self.assertTrue(updated.startswith(original))
+        self.assertEqual(users, {"bob", EMAIL})
+        self.assertEqual(skipped, 1)
+        self.assertEqual(tomllib.loads(updated)["client"], [
+            {"username": "bob", "password": "original"}, {"username": EMAIL, "password": password},
+        ])
+        self.assertEqual(update_credentials(updated, {EMAIL: "ignored"})[0], updated)
+        with self.assertRaises(ValueError):
+            update_credentials(original, {"bad\nname": password})
+        with self.assertRaises(ValueError):
+            update_credentials("[[bad", {EMAIL: password})
+
+    def test_parallel_build_synchronizes_all_active_clients_on_each_node(self):
+        barrier = threading.Barrier(4, timeout=3)
+        another = inbound("hysteria2", 8443, "other", [
+            {"enable": True, "email": "bob", "auth": "bob-only"},
+        ], {"security": "tls"})
+        inbounds = [VLESS, HYSTERIA, another]
+        accounts = active_accounts(inbounds)
+        self.assertEqual(accounts, {EMAIL: "sample+/?:@ secret", "bob": "bob-only"})
+
+        class Panel:
+            def inbounds(self):
+                return inbounds
+
+        class Node:
+            def __init__(self, link):
+                self.link = link
+
+            def synchronize(self, users, selected):
+                self_test.assertEqual(users, accounts)
+                self_test.assertEqual(selected, EMAIL)
+                barrier.wait()
+                return NodeSync(self.link)
+
+        def local(*_):
+            barrier.wait()
+            return ["vless://synthetic"]
+
+        def extra(_):
+            barrier.wait()
+            return ["tt://shared", "vless://synthetic"]
+
+        self_test = self
+        config = Config("http://127.0.0.1", "sample", "sample", "vpn.example.com", None, b"test-admin-token")
+        with patch("xui_bundle_server.personal_links", local), patch("xui_bundle_server.read_extra_links", extra):
+            with running(handler_for(config, Panel(), [Node("freeturn://personal"), Node("tt://personal")])) as api:
+                request = Request(f"{api}/api/build", data=json.dumps({"clientEmail": EMAIL}).encode(),
+                                  headers={"Authorization": "Bearer test-admin-token", "Content-Type": "application/json"})
+                with urlopen(request) as response:
+                    self.assertEqual(cleartext(response.read()).splitlines(),
+                                     ["vless://synthetic", "freeturn://personal", "tt://personal", "tt://shared"])
+
+    def test_node_configuration_and_safe_ssh_arguments(self):
+        nodes = [
+            {"name": "turn", "type": "freeturn", "host": "turn.example.com", "identityFile": "keys/id_ed25519",
+             "knownHostsFile": "keys/known_hosts"},
+            {"name": "trust", "type": "trusttunnel", "host": "trust.example.com", "identityFile": "keys/id_ed25519",
+             "publicAddress": "[2001:db8::1]:443", "reloadCommand": ["systemctl", "restart", "trusttunnel"]},
+            {"enabled": False},
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nodes.json"
+            path.write_text(json.dumps(nodes), encoding="utf-8")
+            turn, trust = load_remote_nodes(path)
+            self.assertEqual(trust.options["settingsPath"], "/opt/trusttunnel/vpn.toml")
+            self.assertEqual(trust.options["publicAddress"], "[2001:db8::1]:443")
+            with patch("remote_nodes.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=b"")) as run:
+                turn.ssh(["freeturn", "client-conf", "--name=bob"])
+            command = run.call_args.args[0]
+            self.assertIn("StrictHostKeyChecking=yes", command)
+            self.assertEqual(command[-2:], ["turn.example.com", "freeturn client-conf --name=bob"])
+            self.assertEqual(run.call_args.kwargs["input"], b"")
+            nodes[0]["host"] = "-oProxyCommand=unsafe"
+            path.write_text(json.dumps(nodes), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_remote_nodes(path)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,119 @@
+"""Update TrustTunnel credentials on a remote Linux node over SSH stdin."""
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+
+MAX_BYTES = 2 * 1024 * 1024
+CLIENT_NAME = re.compile(r"[A-Za-z0-9._@-]+")
+
+
+def valid_client_name(name):
+    return isinstance(name, str) and 0 < len(name) <= 256 and CLIENT_NAME.fullmatch(name) is not None
+
+
+def update_credentials(original, clients):
+    records = tomllib.loads(original).get("client", [])
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise ValueError("Invalid credentials file")
+    existing = {record.get("username") for record in records if isinstance(record.get("username"), str)}
+    additions = []
+    skipped = 0
+    for name, password in clients.items():
+        if not valid_client_name(name):
+            raise ValueError("Invalid client name")
+        if name in existing:
+            continue
+        if not isinstance(password, str) or not password or len(password) > 1024:
+            skipped += 1
+            continue
+        # JSON strings are also TOML basic strings when Unicode is kept intact.
+        quoted_password = json.dumps(password, ensure_ascii=False).replace("\x7f", "\\u007f")
+        additions.append(f"[[client]]\nusername = {json.dumps(name)}\npassword = {quoted_password}\n")
+        existing.add(name)
+    if not additions:
+        return original, existing, skipped
+    updated = original.rstrip("\r\n") + ("\n\n" if original else "") + "\n".join(additions)
+    if len(updated.encode("utf-8")) > MAX_BYTES:
+        raise ValueError("Credentials file exceeds the size limit")
+    tomllib.loads(updated)
+    return updated, existing, skipped
+
+
+def replace_file(path, content, metadata):
+    fd, pending = tempfile.mkstemp(prefix=".onetap-credentials-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode))
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
+
+
+def update_node(request):
+    import fcntl
+
+    path = Path(request["credentialsPath"])
+    lock_path = path.with_name(path.name + ".onetap.lock")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("Credentials path must be a regular file")
+            data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("Credentials file exceeds the size limit")
+        original = data.decode("utf-8")
+        updated, existing, failures = update_credentials(original, request["clients"])
+        commands = {"cwd": path.parent, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                    "timeout": request["commandTimeout"], "check": True}
+        if updated != original:
+            replace_file(path, updated, metadata)
+            try:
+                subprocess.run(request["reloadCommand"], stdout=subprocess.DEVNULL, **commands)
+            except (OSError, subprocess.SubprocessError):
+                replace_file(path, original, metadata)
+                try:
+                    subprocess.run(request["reloadCommand"], stdout=subprocess.DEVNULL, **commands)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                raise
+
+        selected = request.get("selected")
+        link = None
+        if selected is not None and selected in existing:
+            argv = [request["binaryPath"], request["settingsPath"], request["hostsPath"],
+                    f"--client_config={selected}", f"--address={request['publicAddress']}"]
+            output = subprocess.run(argv, stdout=subprocess.PIPE, **commands).stdout
+            if len(output) > MAX_BYTES:
+                raise ValueError("Unexpected export size")
+            links = {line.strip() for line in output.decode("utf-8").splitlines()
+                     if line.strip().startswith("tt://")}
+            if len(links) != 1:
+                raise ValueError("Unexpected TrustTunnel export")
+            link = links.pop()
+        return {"link": link, "failures": failures}
+
+
+if __name__ == "__main__":
+    try:
+        payload = sys.stdin.buffer.read(MAX_BYTES + 1)
+        if len(payload) > MAX_BYTES:
+            raise ValueError("Request exceeds the size limit")
+        print(json.dumps(update_node(json.loads(payload))))
+    except Exception:
+        # Exception messages and subprocess output may contain credentials.
+        sys.exit(1)

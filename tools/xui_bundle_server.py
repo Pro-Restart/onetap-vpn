@@ -8,12 +8,14 @@ import json
 import os
 import re
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import (
@@ -26,6 +28,7 @@ from urllib.request import (
 )
 
 from build_bundle import MAX_BYTES, MAX_PASSWORD_LENGTH, build_bundle
+from remote_nodes import NodeError, NodeSync, load_remote_nodes, valid_client_name
 
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +45,7 @@ EXTRA_SCHEMES = {"freeturn", "tt", "http", "https", "vless", "hysteria2", "hy2",
 REQUEST_LIMIT = 8192
 PANEL_LIMIT = 32 * 1024 * 1024
 PANEL_TIMEOUT = 10
+SYNC_INTERVAL = 60
 
 
 class PanelError(Exception):
@@ -56,6 +60,7 @@ class Config:
     host: str
     extra_links: Path | None
     token: bytes
+    remote_nodes_file: Path | None = None
 
     @classmethod
     def from_env(cls, path=HERE / ".env"):
@@ -93,8 +98,10 @@ class Config:
         if not re.fullmatch(r"[!-~]{1,512}", token):
             raise ValueError("ADMIN_TOKEN must be printable ASCII without spaces")
         extra = values.get("EXTRA_LINKS_FILE")
+        remote = values.get("REMOTE_NODES_FILE")
         return cls(base, required("XUI_USERNAME"), required("XUI_PASSWORD"),
-                   public_host(required("XUI_PUBLIC_HOST")), path.parent / extra if extra else None, token.encode("ascii"))
+                   public_host(required("XUI_PUBLIC_HOST")), path.parent / extra if extra else None, token.encode("ascii"),
+                   path.parent / remote if remote else None)
 
 
 def public_host(host):
@@ -407,13 +414,68 @@ def make_bundle(links, extra, password):
     return build_bundle(content.encode("utf-8"), password)
 
 
+def active_accounts(inbounds):
+    credentials = {}
+    for _, _, client in enabled_clients(inbounds):
+        name = client["email"]
+        if not valid_client_name(name):
+            continue
+        password = text(client.get("password")) or text(client.get("auth"))
+        id_value = text(client.get("id"))
+        previous = credentials.get(name)
+        if previous is None or (not previous[0] and password):
+            credentials[name] = (password, id_value)
+        elif not previous[0] and not previous[1] and id_value:
+            credentials[name] = (password, id_value)
+    return {name: password or id_value or None for name, (password, id_value) in credentials.items()}
+
+
+def synchronize_node(node, accounts, selected=None):
+    try:
+        return node.synchronize(accounts, selected)
+    except (NodeError, OSError):
+        return NodeSync(failures=len(accounts))
+
+
+def background_sync(stop, panel, nodes):
+    while not stop.is_set():
+        started = monotonic()
+        try:
+            accounts = active_accounts(panel.inbounds())
+            with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as executor:
+                results = list(executor.map(lambda node: synchronize_node(node, accounts), nodes))
+            failures = sum(result.failures for result in results)
+            if failures:
+                print(f"Remote synchronization could not complete {failures} account operations.", flush=True)
+        except PanelError:
+            print("Remote synchronization could not reach the 3x-ui panel.", flush=True)
+        stop.wait(max(0, SYNC_INTERVAL - (monotonic() - started)))
+
+
+def collect_bundle_links(config, inbounds, email, nodes):
+    if not any(client["email"] == email for _, _, client in enabled_clients(inbounds)):
+        return [], []
+    accounts = active_accounts(inbounds) if nodes else {}
+    with ThreadPoolExecutor(max_workers=min(8, len(nodes) + 2)) as executor:
+        local = executor.submit(personal_links, inbounds, email, config.host)
+        extra = executor.submit(read_extra_links, config.extra_links)
+        remote = [executor.submit(synchronize_node, node, accounts, email) for node in nodes]
+        links = local.result()
+        for request in remote:
+            result = request.result()
+            if result.link is None:
+                raise NodeError("Incomplete personal bundle")
+            links.append(result.link)
+        return links, extra.result()
+
+
 def attachment(email):
     stem = re.sub(r'[<>:"/\\|?*]', "_", email).strip(". ") or "client"
     fallback = re.sub(r"[^a-zA-Z0-9@._-]", "_", stem)
     return f"attachment; filename=\"{fallback}.otvpn\"; filename*=UTF-8''{quote(stem + '.otvpn', safe='')}"
 
 
-def handler_for(config, panel):
+def handler_for(config, panel, nodes=()):
     page = (HERE / "bundle-builder.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -479,19 +541,32 @@ def handler_for(config, panel):
                 if (not valid_email(email) or not isinstance(password, str)
                         or len(password.encode("utf-16-le")) // 2 > MAX_PASSWORD_LENGTH):
                     raise ValueError()
+                if nodes and not valid_client_name(email):
+                    self.json_response(HTTPStatus.BAD_REQUEST, {
+                        "error": "Для синхронизации используйте имя из латиницы, цифр и символов . _ @ -."
+                    })
+                    return
             except (ValueError, OSError):
                 self.json_response(HTTPStatus.BAD_REQUEST, {"error": "Некорректный запрос."})
                 return
             try:
-                links = personal_links(panel.inbounds(), email, config.host)
+                links, extra = collect_bundle_links(config, panel.inbounds(), email, nodes)
             except PanelError:
                 self.panel_failure()
+                return
+            except NodeError:
+                self.json_response(HTTPStatus.BAD_GATEWAY, {
+                    "error": "Не удалось получить персональные профили со всех узлов. Повторите попытку."
+                })
+                return
+            except (ValueError, OSError):
+                self.json_response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Проверьте конфигурацию генератора."})
                 return
             if not links:
                 self.json_response(HTTPStatus.NOT_FOUND, {"error": "У пользователя нет доступных профилей для экспорта."})
                 return
             try:
-                bundle = make_bundle(links, read_extra_links(config.extra_links), password)
+                bundle = make_bundle(links, extra, password)
             except (ValueError, OSError):
                 self.json_response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "Не удалось создать бандл. Проверьте конфигурацию генератора."})
                 return
@@ -506,14 +581,21 @@ def handler_for(config, panel):
 def main():
     try:
         config = Config.from_env()
+        nodes = load_remote_nodes(config.remote_nodes_file)
     except (ValueError, OSError):
-        raise SystemExit("Check XUI_* and ADMIN_TOKEN in the environment or tools/.env.") from None
-    with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, XuiPanel(config))) as server:
+        raise SystemExit("Check tools/.env and the configured remote nodes file.") from None
+    panel = XuiPanel(config)
+    stop = Event()
+    with ThreadingHTTPServer(("127.0.0.1", 8643), handler_for(config, panel, nodes)) as server:
+        if nodes:
+            Thread(target=background_sync, args=(stop, panel, nodes), daemon=True).start()
         print("Bundle builder listening on http://127.0.0.1:8643", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            stop.set()
 
 
 if __name__ == "__main__":
